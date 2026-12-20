@@ -17,6 +17,7 @@ use windows_sys::Win32::{
 };
 mod dock;
 mod draw;
+mod filemenu;
 mod inventory;
 mod keys;
 mod manager;
@@ -63,6 +64,7 @@ enum Action {
     Notify(u64),
     HidePopup,
     More,
+    ShellVerb(u32),
 
     Run(String),
     Open(String),
@@ -133,6 +135,7 @@ struct State {
     icons: std::collections::HashMap<String, String>,
     dock_offset: usize,
     menu_offset: usize,
+    file_menu: Option<filemenu::Menu>,
     loading: bool,
     pin_error: bool,
     import_disabled: bool,
@@ -422,6 +425,10 @@ fn popup(k: usize) {
                 } else {
                     294
                 };
+            } else if let Some(height) = state(|s| s.file_menu.as_ref().map(filemenu::Menu::height))
+            {
+                r.2 = 316;
+                r.3 = height;
             } else if state(|s| s.selected.is_empty()) {
                 r.3 = if state(|s| s.standalone) { 238 } else { 202 };
                 r.2 = 242;
@@ -455,6 +462,11 @@ fn action(k: usize, a: Action, x: i32) {
         use Action::*;
         let wins = state(|s| s.win);
         let h = wins[if k == MANAGER { MANAGER } else { FILES }];
+        let file_menu = if k == MENU {
+            state(|s| s.file_menu.take())
+        } else {
+            None
+        };
         if (START..=MENU).contains(&k)
             && !matches!(
                 a,
@@ -594,6 +606,16 @@ fn action(k: usize, a: Action, x: i32) {
             Alpha(delta) => dock::change_alpha(delta),
             Preference(option) => dock::change(option, None),
             HidePopup => {}
+            ShellVerb(id) => {
+                if let Some(menu) = file_menu {
+                    menu.invoke(h, id);
+                }
+            }
+            More if file_menu.is_some() => {
+                if let Some(menu) = file_menu {
+                    menu.more(h);
+                }
+            }
             More => {
                 let (path, bg) = state(|s| {
                     if s.desk_menu {
@@ -602,7 +624,7 @@ fn action(k: usize, a: Action, x: i32) {
                         (s.selected.clone(), s.dir == s.selected)
                     }
                 });
-                system::native_menu(h, &path, bg);
+                filemenu::native_menu(h, &path, bg);
                 state(|s| {
                     if s.standalone || s.tray_preview {
                         s.load_desktop();
@@ -767,11 +789,10 @@ fn input(k: usize, msg: &MSG) {
                 });
                 redraw(h);
                 let path = state(|s| s.desk_selection.clone());
-                if path.is_empty() || !system::native_menu(state(|s| s.win[FILES]), &path, false) {
+                if path.is_empty() {
                     popup(MENU);
                 } else {
-                    state(|s| s.load_desktop());
-                    redraw(h);
+                    filemenu::show(path, false);
                 }
             }
             WM_LBUTTONDBLCLK if k == DOCK && !matches!(hit(), Some(Action::Notify(_))) => {}
@@ -849,9 +870,7 @@ fn input(k: usize, msg: &MSG) {
                     });
                     redraw(h);
                     let (p, bg) = state(|s| (s.selected.clone(), s.dir == s.selected && x >= 164));
-                    if !system::native_menu(h, &p, bg) {
-                        popup(MENU);
-                    }
+                    filemenu::show(p, bg);
                 }
             }
             WM_MOUSEMOVE => {
@@ -922,14 +941,19 @@ fn input(k: usize, msg: &MSG) {
                     } else if k == MENU {
                         let mut r = RECT::default();
                         GetClientRect(h, &mut r);
-                        let max = dock::last_offset(&s.bar.menu, r.bottom);
+                        let max = s.file_menu.as_ref().map_or_else(
+                            || dock::last_offset(&s.bar.menu, r.bottom),
+                            |m| m.limit(r.bottom),
+                        );
                         s.menu_offset = s
                             .menu_offset
-                            .saturating_add_signed(if dock::is_history(&s.bar.menu) {
-                                d.signum()
-                            } else {
-                                d
-                            })
+                            .saturating_add_signed(
+                                if s.file_menu.is_some() || dock::is_history(&s.bar.menu) {
+                                    d.signum()
+                                } else {
+                                    d
+                                },
+                            )
                             .min(max);
                     } else if k == MANAGER {
                         let mut r = RECT::default();
@@ -959,7 +983,7 @@ fn input(k: usize, msg: &MSG) {
                 VK_F10 if k == FILES && GetKeyState(VK_SHIFT.into()) < 0 => {
                     let p = state(|s| s.selected.clone());
                     if !p.is_empty() {
-                        system::native_menu(h, &p, false);
+                        filemenu::native_menu(h, &p, false);
                     }
                 }
                 VK_L if k == FILES && GetKeyState(VK_CONTROL.into()) < 0 => {
@@ -1105,6 +1129,41 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         {
             match m {
                 WM_NCCALCSIZE => return 0,
+                // Prime the resize surface only if the pointer settles on an edge.
+                WM_NCMOUSEMOVE
+                    if k == FILES
+                        && (HTLEFT..=HTBOTTOMRIGHT).contains(&(w as u32))
+                        && resize::active().is_none() =>
+                {
+                    SetTimer(h, 31, 45, None);
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE | TME_NONCLIENT,
+                        hwndTrack: h,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut track);
+                }
+                0x02a2 if k == FILES => {
+                    // WM_NCMOUSELEAVE
+                    KillTimer(h, 31);
+                    if resize::active().is_none() {
+                        draw::drop_drag_surface();
+                    }
+                }
+                WM_TIMER if k == FILES && w == 31 => {
+                    KillTimer(h, 31);
+                    if resize::active().is_none() {
+                        let mut r = RECT::default();
+                        GetClientRect(h, &mut r);
+                        STATE.with(|slot| {
+                            if let Ok(mut s) = slot.try_borrow_mut() {
+                                draw::prepare_drag(r.right, r.bottom, &mut s);
+                            }
+                        });
+                    }
+                    return 0;
+                }
                 WM_NCLBUTTONDOWN if resize::begin(h, w as u32, l) => return 0,
                 WM_MOUSEMOVE if resize::drag(h, l) => return 0,
                 WM_LBUTTONUP | WM_CANCELMODE | WM_CAPTURECHANGED => resize::end(h),
@@ -1235,6 +1294,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     }
                 });
                 0
+            }
+            WM_SHOWWINDOW if k == MENU && w == 0 => {
+                let old = STATE.with(|slot| {
+                    slot.try_borrow_mut()
+                        .ok()
+                        .and_then(|mut s| s.file_menu.take())
+                });
+                drop(old);
+                DefWindowProcW(h, m, w, l)
             }
             WM_SHOWWINDOW if k == MANAGER && w == 0 && !spaces::parked(h) => {
                 STATE.with(|s| {
@@ -1934,6 +2002,7 @@ fn main() {
                 DestroyWindow(h);
             }
         }
+        drop(state(|s| s.file_menu.take()));
         draw::shutdown();
         CoUninitialize();
     }

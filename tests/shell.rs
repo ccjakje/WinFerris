@@ -203,6 +203,27 @@ fn standalone() {
                 HTBOTTOMRIGHT as usize,
                 xy(bounds.right - 2, bounds.bottom - 2),
             );
+            // Alternate between expansion and contraction, with large pointer jumps.
+            let mut rapid = vec![];
+            for step in (0..64).map(|i| [0, 48, 96, 144, 192, 144, 96, 48][i % 8]) {
+                let start = std::time::Instant::now();
+                SendMessageW(
+                    window,
+                    WM_MOUSEMOVE,
+                    1,
+                    xy(
+                        bounds.right - bounds.left - 2 - step,
+                        bounds.bottom - bounds.top - 2 - step / 2,
+                    ),
+                );
+                SendMessageW(window, WM_PAINT, 0, 0);
+                rapid.push(start.elapsed().as_micros());
+            }
+            rapid.sort_unstable();
+            println!(
+                "Rapid reversals (us): median {}, p95 {}, max {}",
+                rapid[32], rapid[60], rapid[63]
+            );
             // Drive the captured edge and wait for each client paint separately.
             let mut timings = vec![];
             let mut moves = vec![];
@@ -277,6 +298,18 @@ fn standalone() {
         // Open the Windows context menu on the Downloads sidebar shortcut.
         // Cancel without invoking a verb or changing any files.
         PostMessageW(files, WM_RBUTTONUP, 0, (227 << 16) | 60);
+        let custom = wait("WinRust Menu");
+        let mut size = RECT::default();
+        GetClientRect(custom, &mut size);
+        assert_eq!(size.right, 316);
+        assert!(FindWindowW(wide("#32768").as_ptr(), null()).is_null());
+        std::thread::sleep(Duration::from_millis(130));
+        PostMessageW(
+            custom,
+            WM_LBUTTONDOWN,
+            0,
+            (((size.bottom - 23) << 16) | 74) as isize,
+        );
         let mut native = false;
         for _ in 0..65 {
             let popup = FindWindowW(wide("#32768").as_ptr(), null());

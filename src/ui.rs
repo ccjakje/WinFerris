@@ -353,6 +353,11 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
             }
             c.fill(R(12, 154, w - 24, 1), LINE, 0);
         }
+        MENU if s.file_menu.is_some() => {
+            if let Some(menu) = &s.file_menu {
+                menu.draw(c, s.menu_offset);
+            }
+        }
         MENU => {
             let path = Path::new(&s.selected);
             let name = path

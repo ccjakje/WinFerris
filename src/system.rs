@@ -445,7 +445,7 @@ fn parse_layout(text: &str, mut apps: Vec<(String, String)>) -> StartLayout {
     apps.insert(0, ("WinRust Task Manager".into(), manager::executable()));
     StartLayout { pins, apps, icons }
 }
-thread_local! {static CONTEXT:RefCell<Option<windows::Win32::UI::Shell::IContextMenu>>=const{RefCell::new(None)};}
+thread_local! {pub(crate) static CONTEXT:RefCell<Option<windows::Win32::UI::Shell::IContextMenu>>=const{RefCell::new(None)};}
 pub fn menu_event(msg: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
     use windows::{
         Win32::{
@@ -470,110 +470,6 @@ pub fn menu_event(msg: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         }
     }
 }
-fn string_verb(buf: &[u8]) -> String {
-    let n = buf.iter().position(|v| *v == 0).unwrap_or(buf.len());
-    String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase()
-}
-pub fn native_menu(owner: HWND, path: &str, background: bool) -> bool {
-    use windows::Win32::{
-        Foundation::HWND as H,
-        UI::{Shell as shell, WindowsAndMessaging::HMENU as HM},
-    };
-    unsafe {
-        let mut shown = false;
-        let mut id = null_mut();
-        if SHParseDisplayName(wide(path).as_ptr(), null_mut(), &mut id, 0, null_mut()) < 0 {
-            return false;
-        }
-        let mut last = null_mut();
-        let menu: windows::core::Result<shell::IContextMenu> = shell::SHBindToParent::<
-            shell::IShellFolder,
-        >(id.cast(), Some(&mut last))
-        .and_then(|folder| {
-            if background {
-                let target: shell::IShellFolder = folder.BindToObject(last, None)?;
-                target.CreateViewObject(H(owner))
-            } else {
-                folder.GetUIObjectOf(H(owner), &[last], None)
-            }
-        });
-        if let Ok(menu) = menu {
-            let popup = CreatePopupMenu();
-            if !popup.is_null() {
-                let mut flags = if GetKeyState(VK_SHIFT as i32) < 0 {
-                    shell::CMF_EXTENDEDVERBS
-                } else {
-                    0
-                };
-                let rename = !background && state(|s| s.entries.iter().any(|e| e.1 == path));
-                if rename {
-                    flags |= shell::CMF_CANRENAME;
-                }
-                if menu
-                    .QueryContextMenu(HM(popup), 0, 1, 0x7fff, flags)
-                    .is_ok()
-                    && GetMenuItemCount(popup) > 0
-                {
-                    shown = true;
-                    AppendMenuW(popup, MF_SEPARATOR, 0, null());
-                    AppendMenuW(popup, MF_STRING, 0x8001, wide("WinRust options").as_ptr());
-                    let mut p = POINT::default();
-                    GetCursorPos(&mut p);
-                    SetForegroundWindow(owner);
-                    CONTEXT.with(|c| c.replace(Some(menu.clone())));
-                    let cmd = TrackPopupMenu(
-                        popup,
-                        TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                        p.x,
-                        p.y,
-                        0,
-                        owner,
-                        null(),
-                    );
-                    CONTEXT.with(|c| c.replace(None));
-                    let mut verb = [0u8; 128];
-                    if (1..=0x7fff).contains(&cmd) {
-                        let _ = menu.GetCommandString(
-                            (cmd - 1) as usize,
-                            shell::GCS_VERBA,
-                            None,
-                            windows::core::PSTR(verb.as_mut_ptr()),
-                            verb.len() as u32,
-                        );
-                    }
-                    let verb = string_verb(&verb);
-                    if cmd == 0x8001 {
-                        crate::popup(MENU);
-                    } else if matches!(
-                        verb.as_str(),
-                        "open" | "explore" | "opennewwindow" | "opennewprocess"
-                    ) && Path::new(path).is_dir()
-                    {
-                        action(FILES, Action::Open(path.into()), 0);
-                    } else if verb == "rename" && rename {
-                        begin_rename(owner);
-                    } else if cmd > 0 {
-                        let info = shell::CMINVOKECOMMANDINFO {
-                            cbSize: size_of::<shell::CMINVOKECOMMANDINFO>() as u32,
-                            hwnd: H(owner),
-                            lpVerb: windows::core::PCSTR((cmd - 1) as usize as *const u8),
-                            nShow: SW_SHOWNORMAL,
-                            ..Default::default()
-                        };
-                        if menu.InvokeCommand(&info).is_ok() {
-                            state(|s| s.load(s.dir.clone()));
-                            redraw(owner);
-                        }
-                    }
-                }
-                DestroyMenu(popup);
-            }
-        }
-        CoTaskMemFree(id.cast());
-        shown
-    }
-}
-
 pub fn muted() -> bool {
     unsafe {
         let Ok(e): windows::core::Result<IMMDeviceEnumerator> =

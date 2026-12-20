@@ -390,6 +390,35 @@ impl Canvas<'_> {
     pub fn glyph(&self, r: R, s: &str) {
         self.text(r, s, 17, WHITE, true)
     }
+    pub fn shell_bitmap(&self, bitmap: HBITMAP, x: i32, y: i32) -> bool {
+        if (bitmap as usize) <= 12 || bitmap as isize == -1 {
+            return false;
+        }
+        unsafe {
+            let g = self.renderer;
+            let Ok(source) = g.wic.CreateBitmapFromHBITMAP(
+                windows::Win32::Graphics::Gdi::HBITMAP(bitmap),
+                windows::Win32::Graphics::Gdi::HPALETTE::default(),
+                WICBitmapUsePremultipliedAlpha,
+            ) else {
+                return false;
+            };
+            let Ok(src) = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &source) else {
+                return false;
+            };
+            let Some(b) = g.scaled(&src, 16) else {
+                return false;
+            };
+            g.target.DrawBitmap(
+                &b,
+                Some(&R(x, y, 16, 16).rect()),
+                1.,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+            true
+        }
+    }
     pub fn icon(&self, x: i32, y: i32, n: i32, path: &str) {
         let original = path;
         let path = self
@@ -428,6 +457,118 @@ pub fn clear_tray() {
 pub fn shutdown() {
     GPU.with(|g| g.replace(None));
 }
+
+// Only Files has a fixed left-aligned body. Keep it at device resolution
+// during a drag and anchor the caption and toolbar buttons to the right.
+struct DragSurface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    w: i32,
+    h: i32,
+    cols: i32,
+}
+impl Drop for DragSurface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+impl DragSurface {
+    fn new(w: i32, h: i32, cols: i32) -> Option<Self> {
+        if i64::from(w) * i64::from(h) > 12_000_000 {
+            return None;
+        }
+        unsafe {
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let dc = CreateCompatibleDC(null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bitmap.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            let old = SelectObject(dc, bitmap);
+            if old.is_null() {
+                DeleteObject(bitmap);
+                DeleteDC(dc);
+                return None;
+            }
+            Some(Self {
+                dc,
+                bitmap,
+                old,
+                w,
+                h,
+                cols,
+            })
+        }
+    }
+    fn present(&self, dst: HDC, w: i32, h: i32) -> bool {
+        unsafe {
+            let blit = |x, y, width, height, sx| {
+                BitBlt(dst, x, y, width, height, self.dc, sx, y, SRCCOPY) != 0
+            };
+            blit(0, 0, w - 129, 32, 0)
+                && blit(w - 129, 0, 129, 32, self.w - 129)
+                && blit(0, 32, w - 267, 46, 0)
+                && blit(w - 267, 32, 267, 46, self.w - 267)
+                && blit(0, 78, w, h - 78, 0)
+        }
+    }
+}
+thread_local! {static SURFACE_CACHE:RefCell<Option<DragSurface>>=const{RefCell::new(None)};}
+pub fn drop_drag_surface() {
+    SURFACE_CACHE.with_borrow_mut(|cache| *cache = None);
+}
+pub fn prepare_drag(w: i32, h: i32, s: &mut State) -> bool {
+    if w < 520 || h < 380 {
+        return false;
+    }
+    let cols = if s.dir.is_empty() {
+        ((w - 173) / 268).max(1).min(s.drives.len() as i32)
+    } else {
+        0
+    };
+    SURFACE_CACHE.with_borrow_mut(|cache| {
+        if cache
+            .as_ref()
+            .is_none_or(|b| b.w < w || b.h < h || b.cols != cols)
+        {
+            *cache = None;
+            let width = if cols > 0 && cols < s.drives.len() as i32 {
+                173 + (cols + 1) * 268 - 1
+            } else {
+                (w + 383) & !255
+            };
+            let Some(b) = DragSurface::new(width, (h + 255) & !127, cols) else {
+                return false;
+            };
+            if unsafe { render(s.win[FILES], b.dc, FILES, s, b.w, b.h, true) }.is_err() {
+                return false;
+            }
+            *cache = Some(b);
+        }
+        true
+    })
+}
 pub unsafe fn paint(hwnd: HWND, k: usize, s: &mut State) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
@@ -440,51 +581,82 @@ pub unsafe fn paint(hwnd: HWND, k: usize, s: &mut State) {
             && ps.rcPaint.right > ps.rcPaint.left
             && ps.rcPaint.bottom > ps.rcPaint.top
         {
-            let result = GPU.with(|cell| -> Result<()> {
-                let mut slot = cell.borrow_mut();
-                if slot.is_none() {
-                    *slot = Some(Renderer::new()?);
+            let cached = if k == FILES && resize::active() == Some(hwnd) {
+                prepare_drag(w, h, s)
+                    && SURFACE_CACHE
+                        .with_borrow(|slot| slot.as_ref().is_some_and(|b| b.present(dc, w, h)))
+            } else {
+                if k == FILES {
+                    drop_drag_surface();
                 }
-                let g = slot.as_ref().unwrap();
-                let bounds = windows::Win32::Foundation::RECT {
-                    right: w,
-                    bottom: h,
-                    ..Default::default()
-                };
-                g.target
-                    .BindDC(windows::Win32::Graphics::Gdi::HDC(dc), &bounds)?;
-                g.target.BeginDraw();
-                let progress = s.motion[k].map_or(1., |t| {
-                    1. - (1. - (t.elapsed().as_secs_f32() / 0.145).min(1.)).powi(3)
-                });
-                let opacity = if !s.glass[k] {
-                    1.
-                } else {
-                    s.bar.alpha() as f32 / 100.
-                };
-                g.target.Clear(Some(&color(0x202022, opacity)));
-                let mut c = Canvas {
-                    progress,
-                    renderer: g,
-                    assets: &s.icons,
-                    w,
-                    h,
-                    mouse: s.mouse[k],
-                    hits: vec![],
-                };
-                ui::render(&mut c, k, s);
-                if k == DOCK || k == TRAY {
-                    s.bar.hits.insert(hwnd, c.hits);
-                } else {
-                    s.hits[k] = c.hits;
-                }
-                g.target.EndDraw(None, None)
-            });
+                false
+            };
+            let result = if cached {
+                Ok(())
+            } else {
+                render(hwnd, dc, k, s, w, h, false)
+            };
             if result.is_err() {
                 shutdown();
                 redraw(hwnd);
             }
         }
         EndPaint(hwnd, &ps);
+    }
+}
+
+unsafe fn render(
+    hwnd: HWND,
+    dc: HDC,
+    k: usize,
+    s: &mut State,
+    w: i32,
+    h: i32,
+    snapshot: bool,
+) -> Result<()> {
+    unsafe {
+        GPU.with(|cell| -> Result<()> {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(Renderer::new()?);
+            }
+            let g = slot.as_ref().unwrap();
+            let bounds = windows::Win32::Foundation::RECT {
+                right: w,
+                bottom: h,
+                ..Default::default()
+            };
+            g.target
+                .BindDC(windows::Win32::Graphics::Gdi::HDC(dc), &bounds)?;
+            g.target.BeginDraw();
+            let progress = s.motion[k].map_or(1., |t| {
+                1. - (1. - (t.elapsed().as_secs_f32() / 0.145).min(1.)).powi(3)
+            });
+            let opacity = if !s.glass[k] {
+                1.
+            } else {
+                s.bar.alpha() as f32 / 100.
+            };
+            g.target.Clear(Some(&color(0x202022, opacity)));
+            let mut c = Canvas {
+                progress,
+                renderer: g,
+                assets: &s.icons,
+                w,
+                h,
+                mouse: if snapshot { (-1, -1) } else { s.mouse[k] },
+                hits: vec![],
+            };
+            ui::render(&mut c, k, s);
+            if snapshot {
+                return g.target.EndDraw(None, None);
+            }
+            if k == DOCK || k == TRAY {
+                s.bar.hits.insert(hwnd, c.hits);
+            } else {
+                s.hits[k] = c.hits;
+            }
+            g.target.EndDraw(None, None)
+        })
     }
 }

@@ -2,7 +2,7 @@
 
 A Windows 11 companion shell by [ccjakje](https://github.com/ccjakje), written in Rust with Win32, Direct2D and DirectWrite.
 
-**0.8.1 · experimental** &nbsp; [Build](#build) · [Controls](#controls) · [Windows pins](#windows-pins) · [Task Manager](#task-manager) · [Contributing](CONTRIBUTING.md)
+**0.8.2 · experimental** &nbsp; [Build](#build) · [Controls](#controls) · [Windows pins](#windows-pins) · [Task Manager](#task-manager) · [Contributing](CONTRIBUTING.md)
 
 Run WinRust alongside Explorer by default. An optional per-user installer supports an experimental sign-in shell. Keep a working copy of Setup and try companion mode first.
 
@@ -36,9 +36,9 @@ Run it as a standard user. To exit, right-click empty taskbar space or the clock
 | Window list | The overlapping rectangles open Task View in companion mode or WinRust desktops and windows in standalone mode. Bypass the list by clicking a single running app. The far right edge toggles the desktop. |
 | Start | Type to search, press Enter to launch the first match or choose **All apps**. Recent paths stay in memory. |
 | Files | Click once to select a drive, folder or file. Double-click or press Enter to open. Sidebar links open immediately. Type to filter. Backspace goes back with an empty filter. F5 reloads. |
-| Context menu | Right-click a file, folder or folder background for the native Windows Shell menu. Shift requests extended verbs. Choose **WinRust options** for local actions. F2 renames the selected item. Registered classic handlers such as Git are discovered at each click. Explorer-only modern commands can be absent. |
+| Context menu | Right-click a file, folder or folder background for the dark WinRust menu. Scroll through extension commands. Choose **Show more options** for the classic Shell menu including nested submenus. Shift+F10 opens the extended menu for the selected item. F2 renames the selected item. Registered classic handlers such as Git are discovered at each click. Explorer-only modern commands can be absent. |
 | Clock | Click the time for notifications. Click network or sound for quick settings, volume and media keys. Connectivity and display links open Windows Settings. |
-| Windows | Drag any edge or corner to resize Files or Task Manager. Green minimizes, yellow expands or restores, red hides. Reopen Files from the dock menu. |
+| Windows | Drag any edge or corner to resize Files or Task Manager. While dragging, Files reuses an unscaled preview and refits labels on release. Task Manager reflows live. Green minimizes, yellow expands or restores, red hides. Reopen Files from the dock menu. |
 
 ## Taskbar and appearance
 

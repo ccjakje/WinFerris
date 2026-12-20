@@ -61,6 +61,7 @@ pub fn active() -> Option<HWND> {
 pub fn end(h: HWND) {
     if DRAG.get().is_some_and(|d| d.h == h) {
         DRAG.set(None);
+        draw::drop_drag_surface();
         redraw(h);
         unsafe {
             if GetCapture() == h {
