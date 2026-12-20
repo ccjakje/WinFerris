@@ -1,0 +1,387 @@
+use super::*;
+use std::collections::HashMap;
+use windows_sys::Win32::{
+    Security::*,
+    System::{Registry::*, Services::*, Threading::*},
+};
+#[derive(Default)]
+pub struct Item {
+    pub columns: Vec<String>,
+    pub path: String,
+}
+fn string(s: &[u16]) -> String {
+    String::from_utf16_lossy(&s[..s.iter().position(|v| *v == 0).unwrap_or(s.len())])
+}
+unsafe fn from_ptr(p: *const u16) -> String {
+    unsafe {
+        if p.is_null() {
+            return String::new();
+        }
+        let mut len = 0;
+        while *p.add(len) != 0 {
+            len += 1
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+    }
+}
+fn reg(root: HKEY, key: &str, name: &str) -> String {
+    unsafe {
+        let mut value = [0u16; 2048];
+        let mut len = size_of_val(&value) as u32;
+        if RegGetValueW(
+            root,
+            wide(key).as_ptr(),
+            wide(name).as_ptr(),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+            null_mut(),
+            value.as_mut_ptr().cast(),
+            &mut len,
+        ) == 0
+        {
+            string(&value)
+        } else {
+            String::new()
+        }
+    }
+}
+fn number(root: HKEY, key: &str, name: &str) -> Option<u32> {
+    unsafe {
+        let mut data = [0u32; 32];
+        let mut len = 128;
+        (RegGetValueW(
+            root,
+            wide(key).as_ptr(),
+            wide(name).as_ptr(),
+            if key.contains("StartupApproved") {
+                RRF_RT_REG_BINARY
+            } else {
+                RRF_RT_REG_DWORD
+            },
+            null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut len,
+        ) == 0)
+            .then_some(data[0])
+    }
+}
+pub fn bios() -> Option<u32> {
+    number(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\Session Manager\Power",
+        "FwPOSTTime",
+    )
+}
+pub fn cpu() -> String {
+    reg(
+        HKEY_LOCAL_MACHINE,
+        r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+        "ProcessorNameString",
+    )
+    .trim()
+    .to_string()
+}
+pub fn mhz() -> Option<u32> {
+    number(
+        HKEY_LOCAL_MACHINE,
+        r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+        "~MHz",
+    )
+}
+pub fn gpu() -> String {
+    unsafe {
+        let mut d = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        if EnumDisplayDevicesW(null(), 0, &mut d, 0) != 0 {
+            string(&d.DeviceString)
+        } else {
+            String::new()
+        }
+    }
+}
+pub fn topology() -> (u32, u32, [u64; 3]) {
+    unsafe {
+        let mut len = 0;
+        GetLogicalProcessorInformation(null_mut(), &mut len);
+        let mut v = vec![
+            SYSTEM_LOGICAL_PROCESSOR_INFORMATION::default();
+            len as usize / size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>()
+        ];
+        let (mut packages, mut cores, mut caches) = (0, 0, [0u64; 3]);
+        if GetLogicalProcessorInformation(v.as_mut_ptr(), &mut len) != 0 {
+            for x in &v {
+                if x.Relationship == RelationProcessorCore {
+                    cores += 1
+                }
+                if x.Relationship == RelationProcessorPackage {
+                    packages += 1
+                }
+                if x.Relationship == RelationCache {
+                    let c = x.Anonymous.Cache;
+                    if (1..=3).contains(&c.Level) {
+                        caches[c.Level as usize - 1] += c.Size as u64
+                    }
+                }
+            }
+        }
+        (packages, cores, caches)
+    }
+}
+pub fn identity(h: HANDLE) -> (String, String) {
+    unsafe {
+        let (mut arch, mut native) = (0, 0);
+        IsWow64Process2(h, &mut arch, &mut native);
+        let machine = match if arch == 0 { native } else { arch } {
+            0x8664 => "x64",
+            0x014c => "x86",
+            0xaa64 => "ARM64",
+            _ => "—",
+        };
+        let mut user = String::new();
+        let mut token = null_mut();
+        if OpenProcessToken(h, TOKEN_QUERY, &mut token) != 0 {
+            let mut bytes = [0usize; 128];
+            let mut len = 0;
+            if GetTokenInformation(
+                token,
+                TokenUser,
+                bytes.as_mut_ptr().cast(),
+                size_of_val(&bytes) as u32,
+                &mut len,
+            ) != 0
+            {
+                let sid = (*bytes.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+                let (mut name, mut domain) = ([0u16; 256], [0u16; 256]);
+                let (mut a, mut b, mut kind) = (256, 256, 0);
+                if LookupAccountSidW(
+                    null(),
+                    sid,
+                    name.as_mut_ptr(),
+                    &mut a,
+                    domain.as_mut_ptr(),
+                    &mut b,
+                    &mut kind,
+                ) != 0
+                {
+                    user = string(&name)
+                }
+            }
+            CloseHandle(token);
+        }
+        (user, machine.into())
+    }
+}
+thread_local! {static VERSION:RefCell<HashMap<String,(String,String)>>=RefCell::new(HashMap::new());}
+pub fn version(path: &str) -> (String, String) {
+    VERSION.with(|cache| {
+        if let Some(v) = cache.borrow().get(path) {
+            return v.clone();
+        }
+        let mut result = (String::new(), String::new());
+        if !path.starts_with("stock:") && !path.starts_with(r"\\") {
+            unsafe {
+                let p = wide(path);
+                let size = GetFileVersionInfoSizeW(p.as_ptr(), null_mut());
+                if (1..=4194304).contains(&size) {
+                    let mut data = vec![0u32; (size as usize).div_ceil(4)];
+                    if GetFileVersionInfoW(p.as_ptr(), 0, size, data.as_mut_ptr().cast()) != 0 {
+                        let mut ptr = null_mut();
+                        let mut len = 0;
+                        if VerQueryValueW(
+                            data.as_ptr().cast(),
+                            wide(r"\VarFileInfo\Translation").as_ptr(),
+                            &mut ptr,
+                            &mut len,
+                        ) != 0
+                            && len >= 4
+                        {
+                            let l = ptr.cast::<u16>();
+                            let prefix = format!(
+                                r"\StringFileInfo\{:04x}{:04x}\",
+                                l.read_unaligned(),
+                                l.add(1).read_unaligned()
+                            );
+                            let get = |key: &str| {
+                                let mut p = null_mut();
+                                let mut n = 0;
+                                if VerQueryValueW(
+                                    data.as_ptr().cast(),
+                                    wide(&(prefix.clone() + key)).as_ptr(),
+                                    &mut p,
+                                    &mut n,
+                                ) != 0
+                                    && n > 0
+                                {
+                                    string(std::slice::from_raw_parts(p.cast(), n as usize))
+                                } else {
+                                    String::new()
+                                }
+                            };
+                            result = (get("FileDescription"), get("CompanyName"));
+                        }
+                    }
+                }
+            }
+        }
+        cache.borrow_mut().insert(path.into(), result.clone());
+        result
+    })
+}
+pub fn services() -> Vec<Item> {
+    unsafe {
+        let mut rows = vec![];
+        let scm = OpenSCManagerW(null(), null(), SC_MANAGER_ENUMERATE_SERVICE);
+        if scm.is_null() {
+            return rows;
+        }
+        let mut resume = 0;
+        loop {
+            let mut buf = vec![0u64; 32768];
+            let mut needed = 0;
+            let mut count = 0;
+            let ok = EnumServicesStatusExW(
+                scm,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_WIN32,
+                SERVICE_STATE_ALL,
+                buf.as_mut_ptr().cast(),
+                262144,
+                &mut needed,
+                &mut count,
+                &mut resume,
+                null(),
+            );
+            let more = ok == 0 && GetLastError() == ERROR_MORE_DATA;
+            for e in std::slice::from_raw_parts(
+                buf.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>(),
+                count as usize,
+            ) {
+                let name = from_ptr(e.lpServiceName);
+                let pid = e.ServiceStatusProcess.dwProcessId;
+                let state = match e.ServiceStatusProcess.dwCurrentState {
+                    SERVICE_RUNNING => "Running",
+                    SERVICE_STOPPED => "Stopped",
+                    SERVICE_PAUSED => "Paused",
+                    SERVICE_START_PENDING => "Starting",
+                    SERVICE_STOP_PENDING => "Stopping",
+                    _ => "Pending",
+                };
+                let image = reg(
+                    HKEY_LOCAL_MACHINE,
+                    &format!(r"SYSTEM\CurrentControlSet\Services\{name}"),
+                    "ImagePath",
+                );
+                let group = image
+                    .split_once(" -k ")
+                    .and_then(|(_, v)| v.split_whitespace().next())
+                    .unwrap_or("");
+                rows.push(Item {
+                    columns: vec![
+                        name,
+                        if pid == 0 {
+                            String::new()
+                        } else {
+                            pid.to_string()
+                        },
+                        from_ptr(e.lpDisplayName),
+                        state.into(),
+                        group.into(),
+                    ],
+                    path: String::new(),
+                })
+            }
+            if !more || count == 0 {
+                break;
+            }
+        }
+        CloseServiceHandle(scm);
+        rows.sort_by_cached_key(|r| r.columns[0].to_lowercase());
+        rows
+    }
+}
+pub fn startup() -> Vec<Item> {
+    unsafe {
+        let mut rows = vec![];
+        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            let mut add = |name: String, path: String, group: &str| {
+                let flags = number(
+                    root,
+                    &format!(
+                        r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\{group}"
+                    ),
+                    &name,
+                );
+                let enabled = flags.is_none_or(|v| v & 1 == 0);
+                let publisher = version(&path).1;
+                rows.push(Item {
+                    columns: vec![
+                        name,
+                        publisher,
+                        if enabled { "Enabled" } else { "Disabled" }.into(),
+                        "Not measured".into(),
+                    ],
+                    path,
+                });
+            };
+            for (run, group) in [
+                (r"Software\Microsoft\Windows\CurrentVersion\Run", "Run"),
+                (
+                    r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+                    "Run32",
+                ),
+            ] {
+                let mut key = null_mut();
+                if RegOpenKeyExW(root, wide(run).as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != 0 {
+                    continue;
+                }
+                for index in 0..4096 {
+                    let mut name = [0u16; 1024];
+                    let mut len = 1024;
+                    if RegEnumValueW(
+                        key,
+                        index,
+                        name.as_mut_ptr(),
+                        &mut len,
+                        null(),
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                    ) != 0
+                    {
+                        break;
+                    }
+                    let name = string(&name);
+                    let command = reg(root, run, &name);
+                    let path = if let Some(cmd) = command.strip_prefix('"') {
+                        cmd.split('"').next().unwrap_or_default()
+                    } else if let Some(i) = command.to_ascii_lowercase().find(".exe") {
+                        &command[..i + 4]
+                    } else {
+                        command.split_whitespace().next().unwrap_or_default()
+                    };
+                    let path = if Path::new(path).is_absolute() && !path.starts_with(r"\\") {
+                        path.to_owned()
+                    } else {
+                        "stock:2".into()
+                    };
+                    add(name, path, group);
+                }
+                RegCloseKey(key);
+            }
+            let dir = known(if root == HKEY_CURRENT_USER {
+                &FOLDERID_Startup
+            } else {
+                &FOLDERID_CommonStartup
+            });
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if !name.eq_ignore_ascii_case("desktop.ini") {
+                    add(name, e.path().display().to_string(), "StartupFolder")
+                }
+            }
+        }
+        rows.sort_by_cached_key(|r| (r.columns[2] == "Disabled", r.columns[0].to_lowercase()));
+        rows
+    }
+}

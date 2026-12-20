@@ -1,0 +1,422 @@
+use super::*;
+use windows::Win32::{
+    Media::Audio::{Endpoints::IAudioEndpointVolume, *},
+    System::Com::{CLSCTX_ALL, CoCreateInstance},
+};
+pub fn volume(set: Option<f32>) -> Option<i32> {
+    unsafe {
+        let e: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = e.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
+        let v: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
+        if let Some(level) = set {
+            v.SetMasterVolumeLevelScalar(level.clamp(0., 1.), null())
+                .ok()?;
+        }
+        Some((v.GetMasterVolumeLevelScalar().ok()? * 100.).round() as i32)
+    }
+}
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+pub fn known(id: &windows_sys::core::GUID) -> String {
+    unsafe {
+        let mut p = null_mut();
+        if SHGetKnownFolderPath(id, 0, null_mut(), &mut p) < 0 {
+            return String::new();
+        }
+        let mut n = 0;
+        while *p.add(n) != 0 {
+            n += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+        CoTaskMemFree(p.cast());
+        s
+    }
+}
+pub fn launch(path: &str, dir: Option<&str>) {
+    unsafe {
+        let d = wide(dir.unwrap_or(""));
+        if path.is_empty()
+            || ShellExecuteW(
+                null_mut(),
+                null(),
+                wide(path).as_ptr(),
+                null(),
+                if dir.is_some() { d.as_ptr() } else { null() },
+                SW_SHOWNORMAL,
+            ) as usize
+                <= 32
+        {
+            MessageBoxW(
+                null_mut(),
+                wide(&format!("Could not open {path}")).as_ptr(),
+                wide("WinRust").as_ptr(),
+                MB_ICONWARNING,
+            );
+        }
+    }
+}
+pub fn copy_path(h: HWND, s: &str) {
+    unsafe {
+        let data = wide(s);
+        if OpenClipboard(h) == 0 {
+            return;
+        }
+        let mem = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
+        if !mem.is_null() {
+            let p = GlobalLock(mem);
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), p.cast(), data.len());
+                GlobalUnlock(mem);
+                if EmptyClipboard() != 0 && !SetClipboardData(13, mem).is_null() {
+                    CloseClipboard();
+                    return;
+                }
+            }
+            GlobalFree(mem);
+        }
+        CloseClipboard();
+    }
+}
+pub fn apps() -> Vec<(String, String)> {
+    fn scan(dir: &Path, out: &mut Vec<(String, String)>, depth: u8) {
+        if depth > 8 {
+            return;
+        }
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = e.path();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                scan(&path, out, depth + 1)
+            } else if path
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("lnk"))
+            {
+                out.push((
+                    path.file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into(),
+                    path.display().to_string(),
+                ));
+            }
+        }
+    }
+    let mut out = vec![];
+    for id in [FOLDERID_Programs, FOLDERID_CommonPrograms] {
+        scan(Path::new(&known(&id)), &mut out, 0)
+    }
+    out.sort_by_key(|a| a.0.to_lowercase());
+    out.dedup_by(|a, b| a.0 == b.0);
+    out
+}
+pub fn terminal() -> String {
+    Path::new(&known(&FOLDERID_LocalAppData))
+        .join(r"Microsoft\WindowsApps\wt.exe")
+        .display()
+        .to_string()
+}
+pub fn drives() -> Vec<(String, String, u64, u64)> {
+    unsafe {
+        let mut list = vec![];
+        for ch in 'A'..='Z' {
+            let path = format!("{ch}:\\");
+            let p = wide(&path);
+            if GetDriveTypeW(p.as_ptr()) != 3 {
+                continue;
+            }
+            let (mut free, mut total) = (0, 0);
+            if GetDiskFreeSpaceExW(p.as_ptr(), &mut free, &mut total, null_mut()) == 0 {
+                continue;
+            }
+            let mut name = [0u16; 261];
+            GetVolumeInformationW(
+                p.as_ptr(),
+                name.as_mut_ptr(),
+                261,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                0,
+            );
+            let label = String::from_utf16_lossy(&name);
+            list.push((
+                path,
+                format!("{} ({ch}:)", label.trim_matches('\0')),
+                free,
+                total,
+            ));
+        }
+        list
+    }
+}
+pub fn list(path: &str) -> Result<Vec<(String, String, bool)>, std::io::Error> {
+    let mut v = vec![];
+    for e in std::fs::read_dir(path)?.flatten() {
+        let Ok(name) = e.file_name().into_string() else {
+            continue;
+        };
+        v.push((
+            name,
+            e.path().display().to_string(),
+            e.file_type().is_ok_and(|t| t.is_dir()),
+        ));
+    }
+    v.sort_by_cached_key(|e| (!e.2, e.0.to_lowercase()));
+    Ok(v)
+}
+pub fn clock() -> (String, String) {
+    unsafe {
+        let mut t = SYSTEMTIME::default();
+        GetLocalTime(&mut t);
+        (
+            format!("{:02}:{:02}", t.wHour, t.wMinute),
+            format!("{}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay),
+        )
+    }
+}
+
+pub fn icon_handle(path: &str, small: bool) -> HICON {
+    unsafe {
+        if let Some(id) = path.strip_prefix("stock:") {
+            let mut info = SHSTOCKICONINFO {
+                cbSize: size_of::<SHSTOCKICONINFO>() as u32,
+                ..Default::default()
+            };
+            SHGetStockIconInfo(
+                id.parse().unwrap_or(SIID_APPLICATION),
+                SHGSI_ICON | if small { SHGSI_SMALLICON } else { 0 },
+                &mut info,
+            );
+            return info.hIcon;
+        }
+        let mut info = SHFILEINFOW::default();
+        let mut pidl = null_mut();
+        let text = wide(path);
+        let mut flags = SHGFI_ICON | if small { SHGFI_SMALLICON } else { 0 };
+        let ptr = if path.starts_with("shell:") {
+            if SHParseDisplayName(text.as_ptr(), null_mut(), &mut pidl, 0, null_mut()) < 0 {
+                return null_mut();
+            }
+            flags |= SHGFI_PIDL;
+            pidl.cast()
+        } else {
+            text.as_ptr()
+        };
+        let result = SHGetFileInfoW(
+            ptr,
+            0,
+            &mut info,
+            size_of::<SHFILEINFOW>() as u32,
+            flags | SHGFI_SYSICONINDEX,
+        );
+        if !small
+            && result != 0
+            && let Ok(list) = windows::Win32::UI::Shell::SHGetImageList::<
+                windows::Win32::UI::Controls::IImageList,
+            >(SHIL_EXTRALARGE as i32)
+            && let Ok(icon) = list.GetIcon(info.iIcon, 1)
+            && !icon.0.is_null()
+        {
+            if !info.hIcon.is_null() {
+                DestroyIcon(info.hIcon);
+            }
+            info.hIcon = icon.0;
+        }
+        if !pidl.is_null() {
+            CoTaskMemFree(pidl.cast());
+        }
+        info.hIcon
+    }
+}
+pub struct Pin {
+    pub name: String,
+    pub target: String,
+    pub icon: String,
+}
+
+impl Pin {
+    pub fn new(name: String, target: String) -> Self {
+        let settings = target
+            .to_lowercase()
+            .contains("windows.immersivecontrolpanel_");
+        let icon = if settings {
+            let file = Path::new(&known(&FOLDERID_Windows))
+                .join(r"ImmersiveControlPanel\images\logo.targetsize-48_altform-unplated.png");
+            if file.is_file() {
+                format!("asset:{}", file.display())
+            } else {
+                target.clone()
+            }
+        } else if is_explorer(&target) {
+            format!(r"{}\explorer.exe", known(&FOLDERID_Windows))
+        } else {
+            target.clone()
+        };
+        Self {
+            name,
+            icon,
+            target: if settings {
+                "ms-settings:".into()
+            } else {
+                target
+            },
+        }
+    }
+    pub fn action(&self) -> Action {
+        if is_explorer(&self.target) {
+            Action::Files
+        } else {
+            Action::Run(self.target.clone())
+        }
+    }
+}
+pub fn is_explorer(target: &str) -> bool {
+    target.eq_ignore_ascii_case(r"shell:AppsFolder\Microsoft.Windows.Explorer")
+        || Path::new(target).file_name().is_some_and(|s| {
+            s.eq_ignore_ascii_case("File Explorer.lnk")
+                || s.eq_ignore_ascii_case("Windows Explorer.lnk")
+        })
+}
+fn task_order() -> Vec<u8> {
+    unsafe {
+        use windows_sys::Win32::System::Registry::*;
+        let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband");
+        let name = wide("Favorites");
+        let mut size = 0;
+        let read = |buf, len| {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_BINARY,
+                null_mut(),
+                buf,
+                len,
+            )
+        };
+        if read(null_mut(), &mut size) != 0 || size > 1024 * 1024 {
+            return vec![];
+        }
+        let mut bytes = vec![0u8; size as usize];
+        if read(bytes.as_mut_ptr().cast(), &mut size) != 0 {
+            return vec![];
+        }
+        bytes
+    }
+}
+fn position(bytes: &[u8], name: &str) -> usize {
+    let pattern: Vec<_> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    if pattern.is_empty() {
+        return usize::MAX;
+    }
+    bytes
+        .windows(pattern.len())
+        .position(|v| v == pattern)
+        .unwrap_or(usize::MAX)
+}
+pub fn taskbar() -> Vec<Pin> {
+    let path = Path::new(&known(&FOLDERID_RoamingAppData))
+        .join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+    let names = task_order();
+    let mut items = Vec::new();
+    for file in std::fs::read_dir(path).into_iter().flatten().flatten() {
+        let path = file.path();
+        if !path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("lnk"))
+        {
+            continue;
+        }
+        let label = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        items.push(Pin::new(label, path.display().to_string()));
+    }
+    items.sort_by_cached_key(|p| (position(&names, &p.name), p.name.to_lowercase()));
+    items
+}
+pub struct StartLayout {
+    pub pins: Vec<Pin>,
+    pub apps: Vec<(String, String)>,
+}
+pub fn start_pins() -> Option<StartLayout> {
+    use std::os::windows::process::CommandExt;
+    let ps = Path::new(&known(&FOLDERID_System)).join(r"WindowsPowerShell\v1.0\powershell.exe");
+    let output = std::process::Command::new(ps)
+        .creation_flags(0x08000000)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            include_str!("start-layout.ps1"),
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    Some(parse_layout(&text, apps()))
+}
+
+fn parse_layout(text: &str, mut apps: Vec<(String, String)>) -> StartLayout {
+    let mut pins = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<_> = line.split('\t').collect();
+        match fields.as_slice() {
+            ["app", name, path] if path.starts_with(r"shell:AppsFolder\") => {
+                apps.push((name.to_string(), path.to_string()));
+            }
+            [name, path]
+                if path.starts_with(r"shell:AppsFolder\")
+                    || Path::new(path)
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("lnk")) =>
+            {
+                pins.push(Pin::new(name.to_string(), path.to_string()));
+            }
+            _ => {}
+        }
+    }
+    apps.sort_by_cached_key(|a| a.0.to_lowercase());
+    apps.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+    apps.insert(0, ("WinRust Task Manager".into(), manager::executable()));
+    StartLayout { pins, apps }
+}
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+    #[test]
+    fn separate_pins_and_apps() {
+        let result = parse_layout(
+            "B\tB.lnk\r\nA\tA.lnk\nbad\tfile.exe\napp\tC\tshell:AppsFolder\\C!App\n",
+            vec![],
+        );
+        assert_eq!(
+            result
+                .pins
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["B", "A"]
+        );
+        assert_eq!(result.apps[1].0, "C");
+    }
+    #[test]
+    fn unaligned_order() {
+        let mut b = vec![0];
+        b.extend("First".encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(position(&b, "First"), 1);
+        assert_eq!(position(&b, "Absent"), usize::MAX)
+    }
+    #[test]
+    fn explorer_link() {
+        assert!(is_explorer(r"C:\test\File Explorer.lnk"));
+        assert!(!is_explorer(r"C:\test\Other.lnk"))
+    }
+}
