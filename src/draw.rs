@@ -250,6 +250,32 @@ impl Canvas<'_> {
             }
         }
     }
+    pub fn wrapped(&self, r: R, text: &str) {
+        unsafe {
+            let g = self.renderer;
+            if let Ok(font) = g.font(false, false, 13)
+                && let Ok(layout) = g.write.CreateTextLayout(
+                    &text.encode_utf16().collect::<Vec<_>>(),
+                    &font,
+                    r.2 as f32,
+                    r.3 as f32,
+                )
+            {
+                let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                g.brush.SetColor(&color(WHITE, 1.));
+                g.target.DrawTextLayout(
+                    windows_numerics::Vector2 {
+                        X: r.0 as f32,
+                        Y: r.1 as f32,
+                    },
+                    &layout,
+                    &g.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+        }
+    }
     pub fn chart(&self, r: R, data: &[Option<f64>], col: u32) {
         use windows_numerics::Vector2;
         if r.2 <= 0 || r.3 <= 0 {

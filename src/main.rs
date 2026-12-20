@@ -21,9 +21,12 @@ mod inventory;
 mod keys;
 mod manager;
 mod metrics;
+mod notifications;
+mod spaces;
 const MANAGER: usize = 6;
 const SURFACE: usize = 7;
-const COUNT: usize = 8;
+const NOTICE: usize = 8;
+const COUNT: usize = 9;
 mod system;
 mod tray;
 mod ui;
@@ -40,6 +43,12 @@ enum Action {
     Show(usize),
     Files,
     ReloadPins,
+    History,
+    Space(spaces::Command),
+    ReadNotice(u64),
+    Dismiss,
+    ClearNotices,
+    Listen,
     DockItem(usize),
     Focus(dock::Window),
     PinApp(String, bool),
@@ -141,7 +150,6 @@ struct State {
     search: String,
     scroll_start: usize,
     vol: Option<i32>,
-    restore: Option<RECT>,
 }
 impl State {
     fn load_desktop(&mut self) {
@@ -335,6 +343,7 @@ fn layout_on(r: RECT) -> [R; COUNT] {
         R(0, 0, 284, 290),
         R(center - mw / 2, r.top + (h - 74 - mh) / 2, mw, mh),
         R(r.left, r.top, w, h),
+        R(r.right - 378, taskbar.1 - 128, 364, 116),
     ]
 }
 fn resize_start(h: HWND) {
@@ -405,7 +414,11 @@ fn popup(k: usize) {
                 state(|s| (!s.bar.menu.is_empty()).then(|| dock::height(&s.bar.menu)))
             {
                 r.3 = height;
-                r.2 = 294;
+                r.2 = if state(|s| dock::is_history(&s.bar.menu)) {
+                    374
+                } else {
+                    294
+                };
             } else if state(|s| s.selected.is_empty()) {
                 r.3 = if state(|s| s.standalone) { 238 } else { 202 };
                 r.2 = 242;
@@ -417,7 +430,12 @@ fn popup(k: usize) {
             r.2 = r.2.min(a.right - a.left);
             let dock_menu = state(|s| s.selected.is_empty() && !s.desk_menu);
             if dock_menu {
-                p.x -= r.2 / 2;
+                if state(|s| dock::is_history(&s.bar.menu)) {
+                    r.3 = r.3.min((layout_on(a)[DOCK].1 - a.top - 24).clamp(120, 620));
+                    p.x = a.right - r.2 - 14;
+                } else {
+                    p.x -= r.2 / 2;
+                }
                 p.y = layout_on(a)[DOCK].1 - 8 - r.3;
             }
             r.0 = p.x.clamp(a.left, a.right - r.2);
@@ -506,22 +524,14 @@ fn action(k: usize, a: Action, x: i32) {
                 ShowWindow(h, SW_MINIMIZE);
             }
             Max => {
-                let mut rect = RECT::default();
-                GetWindowRect(h, &mut rect);
-                let r = state(|s| {
-                    let restore = if k == MANAGER {
-                        &mut s.manager.restore
+                ShowWindow(
+                    h,
+                    if IsZoomed(h) != 0 {
+                        SW_RESTORE
                     } else {
-                        &mut s.restore
-                    };
-                    restore.take().unwrap_or_else(|| {
-                        *restore = Some(rect);
-                        let mut r = area(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST));
-                        r.bottom -= s.bar.reserved();
-                        r
-                    })
-                });
-                MoveWindow(h, r.left, r.top, r.right - r.left, r.bottom - r.top, 1);
+                        SW_MAXIMIZE
+                    },
+                );
             }
             Back | Forward => state(|s| s.history(matches!(a, Back))),
             Up => state(|s| {
@@ -556,6 +566,12 @@ fn action(k: usize, a: Action, x: i32) {
                 ShowWindow(h, SW_RESTORE);
                 SetForegroundWindow(h);
             }
+            Space(cmd) => spaces::apply(cmd),
+            History => tray::history(),
+            ReadNotice(id) => tray::read_notice(id),
+            Dismiss => tray::finish(NIN_BALLOONHIDE),
+            Listen => notifications::request(),
+            ClearNotices => tray::clear(),
             ReloadPins => {
                 state(|s| s.import_disabled = false);
                 refresh_pins()
@@ -895,12 +911,15 @@ fn input(k: usize, msg: &MSG) {
                     } else if k == MENU {
                         let mut r = RECT::default();
                         GetClientRect(h, &mut r);
-                        let max = s
-                            .bar
-                            .menu
-                            .len()
-                            .saturating_sub(((r.bottom - 14) / 33).max(1) as usize);
-                        s.menu_offset = s.menu_offset.saturating_add_signed(d).min(max);
+                        let max = dock::last_offset(&s.bar.menu, r.bottom);
+                        s.menu_offset = s
+                            .menu_offset
+                            .saturating_add_signed(if dock::is_history(&s.bar.menu) {
+                                d.signum()
+                            } else {
+                                d
+                            })
+                            .min(max);
                     } else if k == MANAGER {
                         let mut r = RECT::default();
                         GetClientRect(h, &mut r);
@@ -1063,11 +1082,86 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         {
             return result;
         }
+
+        if matches!(k, FILES | MANAGER) && GetWindowLongW(h, GWL_STYLE) as u32 & WS_THICKFRAME != 0
+        {
+            match m {
+                WM_NCCALCSIZE => return 0,
+                WM_NCHITTEST => {
+                    let mut r = RECT::default();
+                    GetWindowRect(h, &mut r);
+                    let x = l as i16 as i32 - r.left;
+                    let y = (l >> 16) as i16 as i32 - r.top;
+                    if IsZoomed(h) != 0 {
+                        return HTCLIENT as isize;
+                    }
+                    let edge = (6 * GetDpiForWindow(h) as i32 / 96).max(5);
+                    let col = if x < edge {
+                        0
+                    } else if x >= r.right - r.left - edge {
+                        2
+                    } else {
+                        1
+                    };
+                    let row = if y < edge {
+                        0
+                    } else if y >= r.bottom - r.top - edge {
+                        2
+                    } else {
+                        1
+                    };
+                    return [
+                        [HTTOPLEFT, HTTOP, HTTOPRIGHT],
+                        [HTLEFT, HTCLIENT, HTRIGHT],
+                        [HTBOTTOMLEFT, HTBOTTOM, HTBOTTOMRIGHT],
+                    ][row][col] as isize;
+                }
+                WM_GETMINMAXINFO if l != 0 => {
+                    let mm = &mut *(l as *mut MINMAXINFO);
+                    let mut monitor = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut monitor)
+                        != 0
+                    {
+                        let r = monitor.rcWork;
+                        let reserve =
+                            STATE.with(|s| s.try_borrow().map_or(0, |s| s.bar.reserved()));
+                        mm.ptMaxPosition = POINT {
+                            x: r.left - monitor.rcMonitor.left,
+                            y: r.top - monitor.rcMonitor.top,
+                        };
+                        mm.ptMaxSize = POINT {
+                            x: r.right - r.left,
+                            y: r.bottom - r.top - reserve,
+                        };
+                        mm.ptMinTrackSize = POINT {
+                            x: mm.ptMaxSize.x.min(if k == FILES { 520 } else { 800 }),
+                            y: mm.ptMaxSize.y.min(380),
+                        };
+                    }
+                    return 0;
+                }
+                WM_SIZE => {
+                    InvalidateRect(h, null(), 0);
+                }
+                _ => {}
+            }
+        }
         match m {
             WM_DWMCOLORIZATIONCOLORCHANGED | WM_THEMECHANGED => {
                 border(h, k);
                 redraw(h);
                 DefWindowProcW(h, m, w, l)
+            }
+            n if n == WM_APP + 11 && k == DOCK => {
+                tray::display();
+                0
+            }
+            WM_TIMER if k == NOTICE && w == 28 => {
+                tray::finish(NIN_BALLOONTIMEOUT);
+                0
             }
             WM_TIMER if w == 19 => {
                 STATE.with(|s| {
@@ -1159,6 +1253,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     1 => Action::Files,
                     2 => Action::RunTask,
                     3 => Action::Desktop,
+                    5 => Action::History,
+                    6 => Action::Tasks,
+                    7 => Action::Space(spaces::Command::New),
+                    8 => Action::Space(spaces::Command::Close),
+                    9 => Action::Space(spaces::Command::Previous),
+                    10 => Action::Space(spaces::Command::Next),
                     _ => Action::Show(START),
                 };
                 action(DOCK, cmd, 0);
@@ -1209,6 +1309,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     );
                     redraw(menu);
                 }
+                0
+            }
+            WM_TIMER if k == DOCK && w == 29 => {
+                notifications::drain();
                 0
             }
             WM_TIMER if k == DOCK && w == 26 => {
@@ -1513,7 +1617,7 @@ fn main() {
             // Keep a separate recovery process alive even if the UI crashes.
             if let Ok(exe) = std::env::current_exe() {
                 let _ = std::process::Command::new(exe)
-                    .arg("--shell-session")
+                    .args(["--shell-session", "--logon"])
                     .status();
             }
             if GetShellWindow().is_null() {
@@ -1576,6 +1680,7 @@ fn main() {
                 "WinRust Menu",
                 "WinRust Task Manager",
                 "WinRust Desktop",
+                "WinRust Notification",
             ][k];
             let ex = if k == SURFACE {
                 WS_EX_TOOLWINDOW
@@ -1584,7 +1689,7 @@ fn main() {
             } else {
                 WS_EX_TOPMOST
                     | WS_EX_TOOLWINDOW
-                    | if k == DOCK || k == TRAY {
+                    | if k == DOCK || k == TRAY || k == NOTICE {
                         WS_EX_NOACTIVATE
                     } else {
                         0
@@ -1596,7 +1701,7 @@ fn main() {
                 wide(name).as_ptr(),
                 WS_POPUP
                     | if k == FILES || k == MANAGER {
-                        WS_MINIMIZEBOX | WS_SYSMENU
+                        WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME | WS_SYSMENU
                     } else {
                         0
                     },
@@ -1680,14 +1785,26 @@ fn main() {
         }
         if standalone {
             let h = owner;
-            for (id, key) in [(1, b'E'), (2, b'R'), (3, b'D'), (4, b'S')] {
+            if !smoke && !std::env::args().any(|a| a == "--no-shortcuts") {
+                RegisterHotKey(h, 6, MOD_WIN | MOD_NOREPEAT, VK_TAB as u32);
+                for (id, key) in [(7, VK_D), (8, VK_F4), (9, VK_LEFT), (10, VK_RIGHT)] {
+                    RegisterHotKey(h, id, MOD_WIN | MOD_CONTROL | MOD_NOREPEAT, key as u32);
+                }
+            }
+            for (id, key) in [(1, b'E'), (2, b'R'), (3, b'D'), (4, b'S'), (5, b'N')] {
                 if id != 1 || hook.is_none() {
                     RegisterHotKey(h, id, MOD_WIN | MOD_NOREPEAT, key as u32);
                 }
             }
         }
+        if standalone && !smoke {
+            notifications::init(owner);
+        }
         refresh_pins();
         dock::tick();
+        if standalone && !smoke && std::env::args().nth(2).as_deref() == Some("--logon") {
+            inventory::logon();
+        }
         SetTimer(state(|s| s.win[DOCK]), 24, 450, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -1711,6 +1828,7 @@ fn main() {
         if !tray_host.is_null() {
             DestroyWindow(tray_host);
         }
+        spaces::restore_all();
         drop(hook);
         state(|s| s.manager.stop());
         for (h, _) in state(|s| std::mem::take(&mut s.bar.mirrors)) {

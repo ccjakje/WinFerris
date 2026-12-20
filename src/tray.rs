@@ -128,6 +128,27 @@ fn apply(packet: &[u8], icons: &mut Vec<Icon>) -> Option<()> {
     if flags & NIF_STATE != 0 && word(data, 284).unwrap_or_default() & 1 != 0 {
         icon.hidden = word(data, 280)? & 1 != 0;
     }
+    if flags & NIF_INFO != 0 && size >= 936 {
+        let field = |raw: &[u8]| {
+            let units = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u16::from_le_bytes(*b))
+                .take_while(|u| *u != 0)
+                .collect::<Vec<_>>();
+            String::from_utf16_lossy(&units).replace(['\r', '\n'], " ")
+        };
+        let text = field(&data[288..800]);
+        let mut title = field(&data[804..932]);
+        if title.is_empty() {
+            title = icon.tip.clone();
+        }
+        if title.is_empty() {
+            title = "Notification".into();
+        }
+        queue(icon.serial, title, text);
+    }
     Some(())
 }
 unsafe extern "system" fn receive(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -519,4 +540,191 @@ fn shell_notify_icon_round_trip() {
         assert_ne!(SetThreadDesktop(old), 0);
         CloseDesktop(desk);
     }
+}
+
+#[derive(Clone)]
+struct Notice {
+    id: u64,
+    serial: u64,
+    title: String,
+    body: String,
+    time: String,
+}
+thread_local! {
+    static HISTORY:RefCell<Vec<Notice>>=const{RefCell::new(Vec::new())};
+    static ACTIVE:Cell<Option<u64>>=const{Cell::new(None)};
+    static PENDING:RefCell<std::collections::VecDeque<(u64,bool)>>=const{RefCell::new(std::collections::VecDeque::new())};
+}
+fn enqueue(id: u64, show: bool) {
+    PENDING.with_borrow_mut(|q| {
+        if q.len() >= 50 {
+            q.pop_front();
+        }
+        q.push_back((id, show));
+    });
+}
+pub fn queue(serial: u64, title: String, body: String) {
+    if PANEL.get().is_null() {
+        return;
+    }
+    let id = NEXT.get() + 1;
+    NEXT.set(id);
+    if body.is_empty() {
+        enqueue(serial, false);
+    } else {
+        HISTORY.with_borrow_mut(|list| {
+            list.insert(
+                0,
+                Notice {
+                    id,
+                    serial,
+                    title,
+                    body,
+                    time: clock().0,
+                },
+            );
+            list.truncate(50);
+        });
+        enqueue(id, true);
+    }
+    unsafe {
+        PostMessageW(PANEL.get(), WM_APP + 11, 0, 0);
+    }
+}
+fn notice(id: u64) -> Option<Notice> {
+    HISTORY.with_borrow(|list| list.iter().find(|n| n.id == id).cloned())
+}
+fn callback(n: &Notice, event: u32) {
+    ICONS.with_borrow(|list| unsafe {
+        if let Some(i) = list
+            .iter()
+            .find(|i| i.serial == n.serial && i.valid() && i.msg >= WM_USER)
+        {
+            if event == NIN_BALLOONUSERCLICK {
+                AllowSetForegroundWindow(i.pid);
+            }
+            let (w, l) = if i.version >= 4 {
+                let mut p = POINT::default();
+                GetCursorPos(&mut p);
+                (
+                    p.x as u16 as usize | ((p.y as u16 as usize) << 16),
+                    event | (i.id << 16),
+                )
+            } else {
+                (i.id as usize, event)
+            };
+            PostMessageW(i.owner, i.msg, w, l as isize);
+        }
+    })
+}
+pub fn display() {
+    let Some((id, show)) = PENDING.with_borrow_mut(|q| q.pop_front()) else {
+        return;
+    };
+    if !show {
+        if ACTIVE
+            .get()
+            .and_then(notice)
+            .is_some_and(|n| n.serial == id)
+        {
+            finish(NIN_BALLOONHIDE);
+        }
+        return;
+    }
+    let Some(n) = notice(id) else { return };
+    finish(NIN_BALLOONHIDE);
+    ACTIVE.set(Some(id));
+    let h = state(|s| s.win[NOTICE]);
+    let R(x, y, w, b) = layout()[NOTICE];
+    unsafe {
+        SetWindowPos(h, HWND_TOPMOST, x, y, w, b, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetTimer(h, 28, 6000, None);
+    }
+    redraw(h);
+    callback(&n, NIN_BALLOONSHOW);
+}
+pub fn finish(event: u32) {
+    let Some(id) = ACTIVE.take() else { return };
+    let h = state(|s| s.win[NOTICE]);
+    unsafe {
+        KillTimer(h, 28);
+        ShowWindow(h, SW_HIDE);
+    }
+    if let Some(n) = notice(id) {
+        callback(&n, event);
+    }
+}
+pub fn clear() {
+    finish(NIN_BALLOONHIDE);
+    HISTORY.with_borrow_mut(Vec::clear);
+    PENDING.with_borrow_mut(|q| q.clear());
+}
+pub fn read_notice(id: u64) {
+    if ACTIVE.get() == Some(id) {
+        finish(NIN_BALLOONUSERCLICK);
+    } else if notice(id).is_some() {
+        enqueue(id, true);
+        display();
+    }
+}
+pub fn history() {
+    if !state(|s| s.standalone || s.tray_preview) {
+        spaces::native_shortcut(VK_N);
+        return;
+    }
+    let mut items = HISTORY.with_borrow(|list| {
+        list.iter()
+            .map(|n| {
+                dock::row(
+                    "\u{ea8f}",
+                    &format!("{}   {} · {}", n.time, n.title, n.body),
+                    Action::ReadNotice(n.id),
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    if items.is_empty() {
+        items.push(dock::row(
+            "\u{ea8f}",
+            "No notifications",
+            Action::ClearNotices,
+        ));
+    } else {
+        items.insert(
+            0,
+            dock::row("\u{e74d}", "Clear all notifications", Action::ClearNotices),
+        );
+    }
+    if notifications::available() {
+        items.push(dock::row(
+            "\u{e7ed}",
+            "Allow Windows notifications",
+            Action::Listen,
+        ));
+    }
+    dock::show(items);
+}
+pub fn render_notice(c: &mut Canvas) {
+    if let Some(n) = ACTIVE.get().and_then(notice) {
+        c.fill(R(0, 0, c.w, c.h), 0x202123, 8);
+        c.hit(R(0, 0, c.w, c.h), Action::ReadNotice(n.id));
+        c.glyph(R(10, 6, 28, 30), "\u{ea8f}");
+        c.text(R(42, 6, c.w - 136, 30), &n.title, 14, WHITE, false);
+        c.right(R(c.w - 96, 6, 50, 30), &n.time, 12, DIM);
+        let close = R(c.w - 38, 6, 30, 30);
+        c.hit(close, Action::Dismiss);
+        c.glyph(close, "\u{e711}");
+        c.wrapped(R(18, 39, c.w - 36, c.h - 49), &n.body);
+    }
+}
+pub fn card(c: &mut Canvas, id: u64, y: i32) {
+    let Some(n) = notice(id) else {
+        return;
+    };
+    let width = c.w - 18;
+    c.fill(R(9, y, width, 88), 0x2d2e31, 7);
+    c.hit(R(9, y, width, 88), Action::ReadNotice(id));
+    c.text(R(22, y + 4, width - 85, 24), &n.title, 14, WHITE, false);
+    c.right(R(c.w - 84, y + 4, 60, 24), &n.time, 12, DIM);
+    c.wrapped(R(22, y + 30, width - 26, 51), &n.body);
 }

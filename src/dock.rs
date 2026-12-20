@@ -9,7 +9,7 @@ pub struct Window {
     pub title: String,
 }
 impl Window {
-    fn valid(&self) -> bool {
+    pub fn valid(&self) -> bool {
         unsafe {
             let mut id = 0;
             GetWindowThreadProcessId(self.h, &mut id) != 0 && id == self.pid
@@ -213,6 +213,7 @@ impl Dock {
         unsafe {
             EnumWindows(Some(visit), (&raw mut list) as isize);
         }
+        spaces::filter(&mut list);
         for win in list {
             let exe = if win.h == files {
                 format!(r"{}\explorer.exe", known(&FOLDERID_Windows))
@@ -404,16 +405,40 @@ pub fn row(icon: &str, label: &str, a: Action) -> Item {
 fn line() -> Item {
     Item(String::new(), String::new(), None)
 }
-pub fn height(items: &[Item]) -> i32 {
-    14 + items
+fn item_height(item: &Item) -> i32 {
+    match item.2 {
+        Some(Action::ReadNotice(_)) => 94,
+        Some(_) => 33,
+        None => 9,
+    }
+}
+pub fn is_history(items: &[Item]) -> bool {
+    items
         .iter()
-        .map(|i| if i.2.is_some() { 33 } else { 9 })
-        .sum::<i32>()
+        .any(|i| matches!(i.2, Some(Action::ClearNotices)))
+}
+pub fn last_offset(items: &[Item], available: i32) -> usize {
+    let mut total = 14;
+    for (index, item) in items.iter().enumerate().rev() {
+        total += item_height(item);
+        if total > available {
+            return (index + 1).min(items.len().saturating_sub(1));
+        }
+    }
+    0
+}
+pub fn height(items: &[Item]) -> i32 {
+    14 + items.iter().map(item_height).sum::<i32>()
 }
 pub fn menu(c: &mut Canvas, items: &[Item], offset: usize) {
     let mut y = 7;
     for Item(icon, label, a) in items.iter().skip(offset) {
         if let Some(a) = a {
+            if let Action::ReadNotice(id) = a {
+                tray::card(c, *id, y);
+                y += 94;
+                continue;
+            }
             if matches!(a, Action::Preference(0)) {
                 for (x, delta, glyph) in [(c.w - 81, -1, "\u{e76b}"), (c.w - 43, 1, "\u{e76c}")] {
                     c.hit(R(x, y, 34, 32), Action::Alpha(delta));
@@ -459,9 +484,6 @@ pub fn render(c: &mut Canvas, s: &State) {
                 if active { accent() } else { 0xababaf },
                 2,
             );
-            if g.windows.len() > 1 {
-                c.fill(R(x + r.2 - 3, cy - 9, 3, 18), DIM, 1);
-            }
         }
         c.hit(r, Action::DockItem(j + s.dock_offset));
         let dy = if r.contains(c.mouse.0, c.mouse.1) {
@@ -569,6 +591,9 @@ pub fn click(i: usize, right: bool) {
         items.push(row(&g.pin.icon, &g.pin.name, launcher(&g)));
     } else if let Some(w) = g.windows.first() {
         items.push(row(&g.pin.icon, &w.title, Focus(w.clone())));
+    }
+    if right && !g.windows.is_empty() && state(|s| s.standalone) {
+        spaces::move_items(&mut items, &g.windows);
     }
     if right && !g.exe.is_empty() && g.exe != manager::executable() {
         items.push(row(
@@ -770,6 +795,9 @@ pub fn end(w: Window, path: String) {
     }
 }
 
+pub fn forget_minimized() {
+    state(|s| s.bar.minimized.clear());
+}
 pub fn desktop() {
     let (restore, windows) = state(|s| {
         let d = &mut s.bar;
@@ -792,7 +820,11 @@ pub fn desktop() {
     }
 }
 pub fn switcher() {
-    let items = state(|s| {
+    if !state(|s| s.standalone || s.tray_preview) {
+        spaces::native_shortcut(VK_TAB);
+        return;
+    }
+    let mut items = state(|s| {
         s.bar
             .groups
             .iter()
@@ -803,9 +835,8 @@ pub fn switcher() {
             })
             .collect::<Vec<_>>()
     });
-    if !items.is_empty() {
-        show(items)
-    }
+    spaces::menu(&mut items);
+    show(items);
 }
 
 pub fn change_alpha(delta: i32) {

@@ -301,18 +301,22 @@ pub fn services() -> Vec<Item> {
     }
 }
 pub fn startup() -> Vec<Item> {
+    startup_entries(|_, _, _| {})
+}
+fn startup_entries(mut collect: impl FnMut(&str, &str, bool)) -> Vec<Item> {
     unsafe {
         let mut rows = vec![];
         for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
-            let mut add = |name: String, path: String, group: &str| {
-                let flags = number(
-                    root,
-                    &format!(
-                        r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\{group}"
-                    ),
-                    &name,
+            let mut add = |name: String, path: String, group: &str, args: &str| {
+                let approval = format!(
+                    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\{group}"
                 );
-                let enabled = flags.is_none_or(|v| v & 1 == 0);
+                let approved = |hive| number(hive, &approval, &name).is_none_or(|v| v & 1 == 0);
+                let enabled =
+                    approved(root) && (root == HKEY_CURRENT_USER || approved(HKEY_CURRENT_USER));
+                if enabled {
+                    collect(&path, args, group == "StartupFolder");
+                }
                 let publisher = version(&path).1;
                 rows.push(Item {
                     columns: vec![
@@ -353,19 +357,13 @@ pub fn startup() -> Vec<Item> {
                     }
                     let name = string(&name);
                     let command = reg(root, run, &name);
-                    let path = if let Some(cmd) = command.strip_prefix('"') {
-                        cmd.split('"').next().unwrap_or_default()
-                    } else if let Some(i) = command.to_ascii_lowercase().find(".exe") {
-                        &command[..i + 4]
-                    } else {
-                        command.split_whitespace().next().unwrap_or_default()
-                    };
+                    let (path, args) = split_run(&command).unwrap_or_default();
                     let path = if Path::new(path).is_absolute() && !path.starts_with(r"\\") {
                         path.to_owned()
                     } else {
                         "stock:2".into()
                     };
-                    add(name, path, group);
+                    add(name, path, group, args);
                 }
                 RegCloseKey(key);
             }
@@ -377,11 +375,166 @@ pub fn startup() -> Vec<Item> {
             for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
                 if !name.eq_ignore_ascii_case("desktop.ini") {
-                    add(name, e.path().display().to_string(), "StartupFolder")
+                    add(name, e.path().display().to_string(), "StartupFolder", "")
                 }
             }
         }
         rows.sort_by_cached_key(|r| (r.columns[2] == "Disabled", r.columns[0].to_lowercase()));
         rows
+    }
+}
+
+fn split_run(command: &str) -> Option<(&str, &str)> {
+    let command = command.trim();
+    if let Some(quoted) = command.strip_prefix('"') {
+        let (path, tail) = quoted.split_once('"')?;
+        return Some((path, tail.trim_start()));
+    }
+    let lower = command.to_ascii_lowercase();
+    let end = lower
+        .match_indices(".exe")
+        .map(|(i, _)| i + 4)
+        .find(|&i| lower[i..].is_empty() || lower[i..].starts_with(char::is_whitespace))?;
+    Some((&command[..end], command[end..].trim_start()))
+}
+fn startup_target(path: &str, folder: bool) -> bool {
+    let p = Path::new(path);
+    if !p.is_absolute() || path.starts_with(['\\', '/']) {
+        return false;
+    }
+    let name = p
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    !matches!(
+        name.as_str(),
+        "winrust.exe" | "winrust-setup.exe" | "explorer.exe"
+    ) && (name.ends_with(".exe") || folder && name.ends_with(".lnk"))
+}
+// Require the exact installer policy, a non-elevated token and a fresh logon ID.
+// Volatile keys disappear on hive unload. No Run/Startup entries are modified.
+fn claim_logon() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let policy = reg(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\Policies\System",
+        "Shell",
+    );
+    if !policy.eq_ignore_ascii_case(&format!("\"{}\" --shell", exe.display())) {
+        return false;
+    }
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevated = TOKEN_ELEVATION::default();
+        let mut stats = TOKEN_STATISTICS::default();
+        let mut len = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&raw mut elevated).cast(),
+            size_of_val(&elevated) as u32,
+            &mut len,
+        ) != 0
+            && elevated.TokenIsElevated == 0
+            && GetTokenInformation(
+                token,
+                TokenStatistics,
+                (&raw mut stats).cast(),
+                size_of_val(&stats) as u32,
+                &mut len,
+            ) != 0;
+        CloseHandle(token);
+        if !ok {
+            return false;
+        }
+        let id = stats.AuthenticationId;
+        let key = wide(&format!(
+            r"Software\WinRust\Logon-{:x}-{:x}",
+            id.HighPart, id.LowPart
+        ));
+        let mut handle = null_mut();
+        let mut disposition = 0;
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            0,
+            null(),
+            REG_OPTION_VOLATILE,
+            KEY_QUERY_VALUE,
+            null(),
+            &mut handle,
+            &mut disposition,
+        ) != 0
+        {
+            return false;
+        }
+        RegCloseKey(handle);
+        disposition == REG_CREATED_NEW_KEY
+    }
+}
+pub fn logon() {
+    use std::{collections::HashSet, os::windows::process::CommandExt};
+    if !claim_logon() {
+        return;
+    }
+    std::thread::spawn(|| unsafe {
+        if CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) < 0 {
+            return;
+        }
+        let mut seen = HashSet::new();
+        startup_entries(|path, args, folder| {
+            if !startup_target(path, folder)
+                || !seen.insert((path.to_lowercase(), args.to_owned()))
+                || !Path::new(path).is_file()
+            {
+                return;
+            }
+            if folder {
+                ShellExecuteW(
+                    null_mut(),
+                    wide("open").as_ptr(),
+                    wide(path).as_ptr(),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                );
+            } else {
+                let mut cmd = std::process::Command::new(path);
+                cmd.current_dir(known(&FOLDERID_System));
+                if !args.is_empty() {
+                    cmd.raw_arg(args);
+                }
+                let _ = cmd.spawn();
+            }
+        });
+        CoUninitialize();
+    });
+}
+#[test]
+fn logon_commands() {
+    assert_eq!(
+        split_run(r#""C:\App Data\test.exe" --flag "hi there""#),
+        Some((r"C:\App Data\test.exe", r#"--flag "hi there""#))
+    );
+    assert_eq!(
+        split_run(r"C:\Program Files\test.EXE -i"),
+        Some((r"C:\Program Files\test.EXE", "-i"))
+    );
+    assert_eq!(split_run(r#""broken.exe"#), None);
+    assert!(startup_target(r"C:\Stuff\App.lnk", true));
+    for path in [
+        r"relative.exe",
+        r"\\server\app.exe",
+        r"C:\WinRust.exe",
+        r"C:\Windows\explorer.exe",
+        r"C:\Stuff\App.lnk",
+    ] {
+        assert!(!startup_target(path, false));
     }
 }

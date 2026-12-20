@@ -2,7 +2,7 @@
 
 A Windows 11 companion shell by [ccjakje](https://github.com/ccjakje), written in Rust with Win32, Direct2D and DirectWrite.
 
-**0.6.0 · experimental** &nbsp; [Build](#build) · [Controls](#controls) · [Windows pins](#windows-pins) · [Task Manager](#task-manager) · [Contributing](CONTRIBUTING.md)
+**0.7.0 · experimental** &nbsp; [Build](#build) · [Controls](#controls) · [Windows pins](#windows-pins) · [Task Manager](#task-manager) · [Contributing](CONTRIBUTING.md)
 
 Run WinRust alongside Explorer by default. An optional per-user installer supports an experimental sign-in shell. Keep a working copy of Setup and try companion mode first.
 
@@ -33,12 +33,12 @@ Run it as a standard user. To exit, right-click empty taskbar space or the clock
 | Surface | What to do |
 | --- | --- |
 | Taskbar | Click to switch, restore or minimize. Click a group to pick a window. Middle-click to launch another instance where supported. Scroll for overflow. |
-| Window list | The overlapping rectangles button lists open windows. Bypass the list by clicking a single running app. The far right edge toggles the desktop. |
+| Window list | The overlapping rectangles open Task View in companion mode or WinRust desktops and windows in standalone mode. Bypass the list by clicking a single running app. The far right edge toggles the desktop. |
 | Start | Type to search, press Enter to launch the first match or choose **All apps**. Recent paths stay in memory. |
 | Files | Click once to select a drive, folder or file. Double-click or press Enter to open. Sidebar links open immediately. Type to filter. Backspace goes back with an empty filter. F5 reloads. |
 | Context menu | Right-click an item or folder background. Choose a location, terminal or properties. Ctrl+C copies the path. **Show more options** requests the Windows Shell context menu. |
-| Clock | Open quick settings, adjust default output volume or send media keys. Connectivity and display links open Windows Settings. |
-| Windows | Green minimizes, yellow expands or restores, red hides. Reopen Files from the dock menu. |
+| Clock | Click the time for notifications. Click network or sound for quick settings, volume and media keys. Connectivity and display links open Windows Settings. |
+| Windows | Drag any edge or corner to resize Files or Task Manager. Green minimizes, yellow expands or restores, red hides. Reopen Files from the dock menu. |
 
 ## Taskbar and appearance
 
@@ -69,7 +69,7 @@ WinRust reads the current user's layout at launch. It checks for shortcut and St
 Right-click empty taskbar space or the clock and select Task Manager. Type a process name or PID to filter and use F5 to refresh. Grouping by windows and executable paths is approximate. End task asks one visible window to close after confirmation.
 
 - Performance shows the last 60 samples. Select a thumbnail to change the graph. CPU frequency is estimated from base frequency and a performance counter. Memory per process is the working set. GPU usage is the busiest engine. GPU numbering follows local counter discovery order. Disk shows busiest physical disk activity plus total read and write speeds. Network charts combined throughput on an adaptive scale and shows busiest interface utilization. Virtual adapters may count the same traffic more than once.
-- For per-process disk and network data, choose **Enable disk & network** on Processes or use Task Manager settings. If Windows requests administrator approval, it applies to a separate copy of the executable in monitoring mode. The UI remains unelevated. This real-time ETW helper counts disk bytes by issuing thread and TCP/UDP bytes by PID. No packet contents, file names or addresses are stored. Short-lived threads or buffered events can lead to missing or delayed samples. Dashes indicate missing data. Closing Task Manager stops the helper. No permanent service is installed.
+- For per-process disk and network data, choose **Enable per-process disk and network monitoring** in Task Manager settings. If Windows requests administrator approval, it applies to a separate copy of the executable in monitoring mode. The UI remains unelevated. This real-time ETW helper counts disk bytes by issuing thread and TCP/UDP bytes by PID. No packet contents, file names or addresses are stored. Short-lived threads or buffered events can lead to missing or delayed samples. Dashes indicate missing data. Closing Task Manager stops the helper. No permanent service is installed.
 - Efficiency mode asks for confirmation, then changes EcoQoS and priority on the selected process. Toggle it again to restore the previous policy in the same WinRust session. Changes can outlast WinRust. Protected processes, system processes, Explorer and WinRust itself are excluded.
 - App history is temporary and measures CPU and available network data for observed foreground apps. Delete usage history clears only WinRust counters. Notifications and startup impact are unavailable.
 - Users lists interactive sessions. Click a session to expand. Details shows available process metadata. Startup apps reads Run entries and startup folders, so some packaged apps may be missing. Services reads the Service Control Manager. Use Startup settings or Open Services to make changes.
@@ -87,9 +87,22 @@ The experimental `--shell` entry point is for an isolated test session where Exp
 - Standalone mode hosts notification icons sent through [Shell_NotifyIcon](https://learn.microsoft.com/windows/win32/api/shellapi/nf-shellapi-shell_notifyicona). Three icons fit on the bar. The arrow shows the full list. The [tray message format](https://geoffchappell.com/studies/windows/shell/shell32/api/shlnot/copydata.htm) is an implementation detail and compatibility can vary by build.
 - Companion mode invokes the existing overflow button through UI Automation on supported Windows layouts and languages. If the button is unavailable, the arrow opens taskbar settings. No existing tray registrations are taken over.
 
+## Standalone desktops, startup and notifications
+
+- **Win+Tab** opens the desktop menu. **Win+Ctrl+D** creates a desktop, **Win+Ctrl+Left/Right** switches and **Win+Ctrl+F4** merges the current desktop into a neighbor. Right-click a running group to move it. Up to 16 desktops last for this session. Inactive windows are minimized and filtered from the bar. Restoring one externally brings it to the active desktop. Other apps can still see these windows. Windows can reserve shortcuts, so the taskbar menu is also available.
+- **Startup** runs once per logon ID when the installer policy matches the supervised shell and the token is unelevated. It reads enabled local EXE commands in user and machine Run/Run32 plus EXE and LNK files in both Startup folders. It checks StartupApproved and deduplicates matching paths and arguments. Companion and smoke modes skip startup. Packaged startup tasks, scripts and RunOnce processing are outside this subset.
+- **Win+N** or the clock opens notification history. Tray balloons support click, dismiss and timeout callbacks. The last 50 messages stay in process memory until cleared or the shell exits. Clearing the list only affects WinRust. Companion mode opens Windows notification center.
+- The Task Manager heat map highlights higher loads on fixed scales. Full intensity corresponds to 100% CPU/GPU, 4 GiB memory, 50 MB/s disk or 100 Mbps network. Missing readings stay uncolored.
+
+### Optional Windows toast access
+
+The standard setup handles tray balloons. For modern toasts, build with `.\installer\build.ps1 -Identity` using the Windows SDK. The matching Setup and unsigned external-location MSIX are in `target\identity`. Follow [Microsoft’s identity package steps](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/grant-identity-to-nonpackaged-apps) to sign with a trusted matching publisher and register the package against the installed directory. Setup does not install certificates or register this package.
+
+In the identity build, choose **Allow Windows notifications** in standalone notification history. The [notification listener](https://learn.microsoft.com/en-us/windows/uwp/design/shell/tiles-and-notifications/notification-listener) needs user consent. When authorized it checks for new toast text every three seconds, skipping the initial backlog. Short-lived toasts can be missed. Windows toast actions are not relayed. This path still needs testing with a signed package and an actual logon.
+
 ## Preview limits
 
-The taskbar overlays the bottom of each work area. In companion mode it sits above the original Windows taskbar. It does not reserve desktop space. Apps hosted by another executable may group differently from Windows. File operations are limited. The tray shows connectivity and audio mute state. AppBar requests, balloon notifications, system notification history, virtual desktops and the full Windows logon startup sequence are incomplete. Test sign-in and recovery on a disposable account before relying on this mode. Blur, rounded corners and accent borders depend on Windows composition and theme settings.
+The taskbar overlays the bottom of each work area. In companion mode it sits above the original Windows taskbar. It does not reserve desktop space. Apps hosted by another executable may group differently from Windows. File operations are limited. The tray shows connectivity and audio mute state. AppBar support, native desktop isolation and the complete Windows logon sequence remain incomplete. Test sign-in and recovery on a disposable account before relying on this mode. Blur, rounded corners and accent borders depend on Windows composition and theme settings.
 
 ## License
 

@@ -8,6 +8,7 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
         if s.muted { "\u{e74f}" } else { "\u{e767}" },
     ];
     match k {
+        NOTICE => tray::render_notice(c),
         SURFACE => {
             let (pitch, rows, capacity) = desktop_grid(s, w, h);
             let n = if s.large_desktop { 48 } else { 32 };
@@ -103,7 +104,8 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
                 let (t, d) = clock();
                 tray::paint(c, &s.tray_icons, w - 200);
                 c.hit(R(w - 200, 2, 31, h - 4), Overflow);
-                c.hit(R(w - 169, 2, 155, h - 4), Show(CONTROL));
+                c.hit(R(w - 169, 2, 66, h - 4), Show(CONTROL));
+                c.hit(R(w - 103, 2, 90, h - 4), History);
                 for (i, g) in status.iter().enumerate() {
                     c.glyph(R(w - 200 + i as i32 * 31, 0, 31, h), g);
                 }
@@ -118,7 +120,8 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
             let shift = s.bar.tray_width;
             tray::paint(c, &s.tray_icons, shift + 4);
             c.hit(R(5 + shift, 2, 44, h - 4), Overflow);
-            c.hit(R(49 + shift, 2, w - 54 - shift, h - 4), Show(CONTROL));
+            c.hit(R(49 + shift, 2, 70, h - 4), Show(CONTROL));
+            c.hit(R(119 + shift, 2, w - 124 - shift, h - 4), History);
             for (i, g) in status.iter().enumerate() {
                 c.glyph(R(shift + 15 + i as i32 * 34, 0, 34, h), g)
             }
@@ -423,11 +426,7 @@ fn files(c: &mut Canvas, s: &State) {
         WHITE,
         false,
     );
-    for (j, col) in [0x28c840, 0xffbd2e, 0xff605a].into_iter().enumerate() {
-        let x = w - 103 + j as i32 * 39;
-        c.hit(R(x - 16, 0, 32, 28), [Min, Max, Hide][j].clone());
-        c.fill(R(x - 6, 8, 12, 12), col, 6);
-    }
+    crate::ui::caption(c);
     for (x, g, a) in [
         (0, "\u{e76b}", Back),
         (28, "\u{e76c}", Forward),
@@ -599,4 +598,15 @@ pub fn desktop_grid(s: &State, w: i32, h: i32) -> (i32, i32, usize) {
     let rows = ((h - 16 - s.bar.reserved()) / pitch).max(1);
     let columns = ((w - 16) / 96).max(1);
     (pitch, rows, (columns * rows) as usize)
+}
+
+pub fn caption(c: &mut Canvas) {
+    for (j, col) in [0x28c840, 0xffbd2e, 0xff605a].into_iter().enumerate() {
+        let x = c.w - 106 + j as i32 * 39;
+        c.hit(
+            R(x - 16, 6, 32, 26),
+            [Action::Min, Action::Max, Action::Hide][j].clone(),
+        );
+        c.fill(R(x - 6, 13, 12, 12), col, 6);
+    }
 }

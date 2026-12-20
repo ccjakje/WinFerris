@@ -28,7 +28,7 @@ pub struct Manager {
     sort: usize,
     descending: bool,
     pub selected: Option<(u32, u64)>,
-    pub restore: Option<RECT>,
+
     pub paused: bool,
 }
 #[derive(Clone)]
@@ -557,11 +557,7 @@ pub fn render(c: &mut Canvas, m: &Manager) {
         );
         c.hits.push((R(sx, 4, sw, 32), Section(m.page)));
     }
-    for (j, col) in [0x28c840, 0xffbd2e, 0xff605a].into_iter().enumerate() {
-        let x = w - 102 + j as i32 * 39;
-        c.hit(R(x - 16, 0, 32, 26), [Min, Max, Hide][j].clone());
-        c.fill(R(x - 6, 5, 12, 12), col, 6)
-    }
+    crate::ui::caption(c);
     c.hit(R(5, 45, 40, 38), ToggleSidebar);
     c.text(R(5, 45, 40, 38), "\u{e700}", 15, WHITE, true);
     let nav = [
@@ -640,39 +636,6 @@ pub fn render(c: &mut Canvas, m: &Manager) {
         .iter()
         .find(|r| Some((r.pid, r.start)) == m.selected && r.group != 2 && can_close)
         .and_then(|r| r.eco);
-    if m.page == 0 && w - side > 710 {
-        let r = R(side + 118, 50, 207, 32);
-        let (label, button) = if m.remote.as_ref().is_some_and(|r| r.failed()) {
-            ("Monitoring failed · Reset", true)
-        } else if m.frame.traffic.is_some() {
-            (
-                if m.remote.is_some() {
-                    "Disk & network live · Stop"
-                } else {
-                    "Disk & network live"
-                },
-                m.remote.is_some(),
-            )
-        } else if m.remote.is_some() {
-            ("Starting monitor…", false)
-        } else {
-            ("Enable disk & network", true)
-        };
-        if button {
-            c.hit(r, DetailsIO);
-        }
-        c.text(
-            r,
-            label,
-            12,
-            if m.frame.traffic.is_some() {
-                0x80e080
-            } else {
-                BLUE
-            },
-            true,
-        );
-    }
     for (x, n, g, t, action) in [
         (w - 396, 115, "\u{e710}", "Run new task", Some(RunTask)),
         (
@@ -862,7 +825,16 @@ pub fn render(c: &mut Canvas, m: &Manager) {
                 }
                 _ => "—".into(),
             };
-            if *label == "CPU" && row.cpu.unwrap_or_default() > 1. {
+
+            let load = match *label {
+                "CPU" => row.cpu,
+                "GPU" => row.gpu,
+                "Memory" | "Peak memory" => row.mem.map(|b| b as f64 / 1048576. / 40.96),
+                "Disk" => row.disk.map(|mb| mb * 2.),
+                "Network" => row.network,
+                _ => None,
+            };
+            if let Some(color) = heat(load) {
                 c.fill(
                     R(
                         boundaries[i] + 1,
@@ -870,9 +842,9 @@ pub fn render(c: &mut Canvas, m: &Manager) {
                         boundaries[i + 1] - boundaries[i] - 1,
                         28,
                     ),
-                    0x293641,
+                    color,
                     0,
-                )
+                );
             }
             if i == 1 {
                 c.text(cell(i, y), &t, 12, WHITE, false)
@@ -1076,4 +1048,22 @@ mod tests {
     fn idle_child() {
         std::thread::sleep(std::time::Duration::from_secs(8));
     }
+}
+
+// Fixed scales keep an idle process from flashing when other processes exit.
+fn heat(load: Option<f64>) -> Option<u32> {
+    let v = load?;
+    if !v.is_finite() || v < 0.05 {
+        return None;
+    }
+    let level = (v.min(100.) / 100.).sqrt();
+    let channel = |base: u32, range: f64| base + (range * level).round() as u32;
+    Some((channel(29, 20.) << 16) | (channel(32, 43.) << 8) | channel(35, 59.))
+}
+#[test]
+fn heat_scale() {
+    assert_eq!(heat(None), None);
+    assert_eq!(heat(Some(0.)), None);
+    assert!(heat(Some(0.2)) < heat(Some(50.)));
+    assert_eq!(heat(Some(200.)), heat(Some(100.)));
 }

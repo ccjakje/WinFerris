@@ -131,12 +131,85 @@ fn standalone() {
             std::thread::sleep(Duration::from_millis(30));
         }
         assert!(found, "tray right-click callback");
+        icon.uFlags = NIF_INFO;
+        icon.szInfo[0] = 66;
+        icon.szInfoTitle[0] = 65;
+        assert_ne!(Shell_NotifyIconW(NIM_MODIFY, &icon), 0);
+        let toast = wait("WinRust Notification");
+        std::thread::sleep(Duration::from_millis(150));
+        PostMessageW(toast, WM_LBUTTONDOWN, 0, (50 << 16) | 50);
+        let mut events = vec![];
+        for _ in 0..50 {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, owner, WM_APP + 7, WM_APP + 7, PM_REMOVE) != 0 {
+                events.push(msg.lParam as u32 & 0xffff);
+            }
+            if events.contains(&NIN_BALLOONUSERCLICK) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(
+            events.contains(&NIN_BALLOONSHOW) && events.contains(&NIN_BALLOONUSERCLICK),
+            "{events:?}"
+        );
         assert_ne!(Shell_NotifyIconW(NIM_DELETE, &icon), 0);
         DestroyWindow(owner);
         PostMessageW(bar, WM_APP + 10, 0, 0);
         wait("WinRust Start");
         PostMessageW(bar, WM_APP + 10, 1, 0);
-        wait("WinRust");
+        let files = wait("WinRust");
+        PostMessageW(bar, WM_RBUTTONUP, 0, 0);
+        let menu = wait("WinRust Menu");
+        std::thread::sleep(Duration::from_millis(150));
+        PostMessageW(menu, WM_LBUTTONDOWN, 0, (59 << 16) | 60);
+        let manager = wait("WinRust Task Manager");
+        for window in [files, manager] {
+            let mut bounds = RECT::default();
+            GetWindowRect(window, &mut bounds);
+            for (iy, y) in [
+                bounds.top + 1,
+                (bounds.top + bounds.bottom) / 2,
+                bounds.bottom - 2,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for (ix, x) in [
+                    bounds.left + 1,
+                    (bounds.left + bounds.right) / 2,
+                    bounds.right - 2,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let hit =
+                        SendMessageW(window, WM_NCHITTEST, 0, ((y << 16) | (x & 65535)) as isize);
+                    assert_eq!(
+                        hit as u32,
+                        [
+                            [HTTOPLEFT, HTTOP, HTTOPRIGHT],
+                            [HTLEFT, HTCLIENT, HTRIGHT],
+                            [HTBOTTOMLEFT, HTBOTTOM, HTBOTTOMRIGHT]
+                        ][iy][ix]
+                    );
+                }
+            }
+            SendMessageW(window, WM_SYSCOMMAND, SC_MAXIMIZE as usize, 0);
+            assert_ne!(IsZoomed(window), 0);
+            SendMessageW(window, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+            assert_eq!(IsZoomed(window), 0);
+        }
+        for (command, minimized) in [(7, true), (9, false), (10, true), (8, false)] {
+            PostMessageW(bar, WM_HOTKEY, command, 0);
+            for _ in 0..60 {
+                if (IsIconic(files) != 0) == minimized {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            assert_eq!(IsIconic(files) != 0, minimized, "desktop command {command}");
+        }
         PostMessageW(bar, WM_CLOSE, 0, 0);
         assert_eq!(WaitForSingleObject(info.hProcess, 10000), WAIT_OBJECT_0);
         let mut code = 0;
