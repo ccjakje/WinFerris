@@ -40,7 +40,14 @@ fn color(c: u32, a: f32) -> D2D1_COLOR_F {
         a,
     }
 }
+#[derive(Eq, PartialEq, Hash)]
+struct LayoutKey {
+    label: String,
+    size: i32,
+    align: i32,
+}
 struct Renderer {
+    layouts: RefCell<HashMap<LayoutKey, IDWriteTextLayout>>,
     factory: ID2D1Factory,
     target: ID2D1DCRenderTarget,
     write: IDWriteFactory,
@@ -73,6 +80,7 @@ impl Renderer {
                 wic,
                 brush,
                 fonts: Default::default(),
+                layouts: Default::default(),
                 icons: Default::default(),
             })
         }
@@ -239,13 +247,46 @@ impl Canvas<'_> {
             let g = self.renderer;
             if let Ok(font) = g.font(glyph, center, size) {
                 g.brush.SetColor(&color(col, 1.));
-                g.target.DrawText(
-                    &s.encode_utf16().collect::<Vec<_>>(),
-                    &font,
-                    &r.rect(),
+                if r.2 <= 0 || r.3 <= 0 || s.is_empty() {
+                    return;
+                }
+                let key = LayoutKey {
+                    label: s.to_owned(),
+                    size,
+                    align: font.GetTextAlignment().0,
+                };
+                let mut layouts = g.layouts.borrow_mut();
+                if layouts.len() >= 1024 {
+                    layouts.clear();
+                }
+                let layout = match layouts.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let Ok(l) = g.write.CreateTextLayout(
+                            &s.encode_utf16().collect::<Vec<_>>(),
+                            &font,
+                            r.2 as f32,
+                            r.3 as f32,
+                        ) else {
+                            return;
+                        };
+                        e.insert(l)
+                    }
+                };
+                if layout.GetMaxWidth() != r.2 as f32 {
+                    let _ = layout.SetMaxWidth(r.2 as f32);
+                }
+                if layout.GetMaxHeight() != r.3 as f32 {
+                    let _ = layout.SetMaxHeight(r.3 as f32);
+                }
+                g.target.DrawTextLayout(
+                    windows_numerics::Vector2 {
+                        X: r.0 as f32,
+                        Y: r.1 as f32,
+                    },
+                    layout as &IDWriteTextLayout,
                     &g.brush,
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
                 );
             }
         }
@@ -394,7 +435,11 @@ pub unsafe fn paint(hwnd: HWND, k: usize, s: &mut State) {
         let mut rect = RECT::default();
         GetClientRect(hwnd, &mut rect);
         let (w, h) = (rect.right, rect.bottom);
-        if w > 0 && h > 0 {
+        if w > 0
+            && h > 0
+            && ps.rcPaint.right > ps.rcPaint.left
+            && ps.rcPaint.bottom > ps.rcPaint.top
+        {
             let result = GPU.with(|cell| -> Result<()> {
                 let mut slot = cell.borrow_mut();
                 if slot.is_none() {

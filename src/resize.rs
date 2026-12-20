@@ -1,5 +1,5 @@
 // Keep a borderless DWM surface. Capture starts on the non-client edge
-// and subsequent moves arrive in the changing client coordinate system.
+// and all geometry is calculated from the original screen-space bounds.
 use super::*;
 use std::cell::Cell;
 #[derive(Clone, Copy)]
@@ -9,6 +9,7 @@ struct Drag {
     anchor: POINT,
     bounds: RECT,
     min: POINT,
+    last: RECT,
 }
 thread_local! {static DRAG:Cell<Option<Drag>>=const{Cell::new(None)};}
 fn point(l: LPARAM) -> POINT {
@@ -49,13 +50,18 @@ pub fn begin(h: HWND, edge: u32, l: LPARAM) -> bool {
             anchor: point(l),
             bounds,
             min: limits.ptMinTrackSize,
+            last: bounds,
         }));
         true
     }
 }
+pub fn active() -> Option<HWND> {
+    DRAG.get().map(|d| d.h)
+}
 pub fn end(h: HWND) {
     if DRAG.get().is_some_and(|d| d.h == h) {
         DRAG.set(None);
+        redraw(h);
         unsafe {
             if GetCapture() == h {
                 ReleaseCapture();
@@ -63,13 +69,43 @@ pub fn end(h: HWND) {
         }
     }
 }
-pub fn drag(h: HWND, l: LPARAM) -> bool {
-    let Some(d) = DRAG.get().filter(|d| d.h == h) else {
+// Use the latest cursor sample for queued moves. In particular, a left/top
+// drag shifts the client origin, so stale client coordinates cause jitter.
+pub fn handle_input(msg: &MSG) -> bool {
+    if !matches!(msg.message, WM_MOUSEMOVE | WM_LBUTTONUP) || active() != Some(msg.hwnd) {
         return false;
+    }
+    unsafe {
+        let mut p = msg.pt;
+        if msg.message == WM_MOUSEMOVE {
+            GetCursorPos(&mut p);
+        }
+        apply(msg.hwnd, p);
+        if msg.message == WM_LBUTTONUP {
+            end(msg.hwnd);
+        }
+        // WM_PAINT has lower priority than mouse input. Present the new size
+        // before waiting for more input, even during a continuous drag.
+        UpdateWindow(msg.hwnd);
+    }
+    true
+}
+pub fn drag(h: HWND, l: LPARAM) -> bool {
+    if active() != Some(h) {
+        return false;
+    }
+    let mut p = point(l);
+    unsafe {
+        ClientToScreen(h, &mut p);
+    }
+    apply(h, p);
+    true
+}
+fn apply(h: HWND, p: POINT) {
+    let Some(mut d) = DRAG.get().filter(|d| d.h == h) else {
+        return;
     };
     unsafe {
-        let mut p = point(l);
-        ClientToScreen(h, &mut p);
         let mut r = d.bounds;
         let dx = p.x - d.anchor.x;
         let dy = p.y - d.anchor.y;
@@ -85,16 +121,27 @@ pub fn drag(h: HWND, l: LPARAM) -> bool {
         if matches!(d.edge, HTBOTTOM | HTBOTTOMLEFT | HTBOTTOMRIGHT) {
             r.bottom = (r.bottom + dy).max(r.top + d.min.y);
         }
-        SetWindowPos(
+        if (d.last.left, d.last.top, d.last.right, d.last.bottom)
+            == (r.left, r.top, r.right, r.bottom)
+        {
+            return;
+        }
+        let old = d.last;
+        d.last = r;
+        DRAG.set(Some(d));
+        if SetWindowPos(
             h,
             null_mut(),
             r.left,
             r.top,
             r.right - r.left,
             r.bottom - r.top,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-        cursor(d.edge);
-        true
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+        ) == 0
+            && active() == Some(h)
+        {
+            d.last = old;
+            DRAG.set(Some(d));
+        }
     }
 }

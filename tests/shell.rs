@@ -203,21 +203,57 @@ fn standalone() {
                 HTBOTTOMRIGHT as usize,
                 xy(bounds.right - 2, bounds.bottom - 2),
             );
-            SendMessageW(
-                window,
-                WM_MOUSEMOVE,
-                1,
-                xy(
-                    bounds.right - bounds.left - 26,
-                    bounds.bottom - bounds.top - 18,
-                ),
+            // Drive the captured edge and wait for each client paint separately.
+            let mut timings = vec![];
+            let mut moves = vec![];
+            for step in 1..=48 {
+                let start = std::time::Instant::now();
+                SendMessageW(
+                    window,
+                    WM_MOUSEMOVE,
+                    1,
+                    xy(
+                        bounds.right - bounds.left - 2 - step * 2,
+                        bounds.bottom - bounds.top - 2 - step,
+                    ),
+                );
+                moves.push(start.elapsed().as_micros());
+                SendMessageW(window, WM_PAINT, 0, 0);
+                timings.push(start.elapsed().as_micros());
+            }
+            timings.sort_unstable();
+            moves.sort_unstable();
+            println!("Move only: median {}us p95 {}us", moves[24], moves[45]);
+            println!(
+                "{} 48 resize + paint samples (us): median {}, p95 {}, max {}",
+                if window == files { "Files" } else { "Manager" },
+                timings[24],
+                timings[45],
+                timings[47]
             );
             SendMessageW(window, WM_LBUTTONUP, 0, 0);
             let mut after = RECT::default();
             GetWindowRect(window, &mut after);
             assert_eq!(
                 (after.right, after.bottom),
-                (bounds.right - 24, bounds.bottom - 16)
+                (bounds.right - 96, bounds.bottom - 48)
+            );
+            SendMessageW(
+                window,
+                WM_NCLBUTTONDOWN,
+                HTTOPLEFT as usize,
+                xy(after.left + 1, after.top + 1),
+            );
+            for _ in 0..24 {
+                // Moving left/up by two pixels changes the client origin each time.
+                SendMessageW(window, WM_MOUSEMOVE, 1, xy(-1, -1));
+            }
+            SendMessageW(window, WM_LBUTTONUP, 0, 0);
+            let mut moved = RECT::default();
+            GetWindowRect(window, &mut moved);
+            assert_eq!(
+                (moved.left, moved.top, moved.right, moved.bottom),
+                (after.left - 48, after.top - 48, after.right, after.bottom)
             );
             SendMessageW(window, WM_SYSCOMMAND, SC_MAXIMIZE as usize, 0);
             assert_ne!(IsZoomed(window), 0);

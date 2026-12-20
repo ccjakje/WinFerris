@@ -2,7 +2,7 @@
 
 A Windows 11 companion shell by [ccjakje](https://github.com/ccjakje), written in Rust with Win32, Direct2D and DirectWrite.
 
-**0.8.0 · experimental** &nbsp; [Build](#build) · [Controls](#controls) · [Windows pins](#windows-pins) · [Task Manager](#task-manager) · [Contributing](CONTRIBUTING.md)
+**0.8.1 · experimental** &nbsp; [Build](#build) · [Controls](#controls) · [Windows pins](#windows-pins) · [Task Manager](#task-manager) · [Contributing](CONTRIBUTING.md)
 
 Run WinRust alongside Explorer by default. An optional per-user installer supports an experimental sign-in shell. Keep a working copy of Setup and try companion mode first.
 
@@ -104,7 +104,7 @@ For an isolated Windows 11 development account only, `.\installer\build.ps1 -Tes
 
 ### Integration checks
 
-Run `cargo test --locked --test shell -- --ignored --nocapture` on an interactive Windows host. It starts the shell on a separate, never activated desktop without changing the sign-in policy. It tests tray callbacks, notifications, resizing, desktop switching and opening a native folder menu. It does not simulate a full account logon. For a real recovery test, use a disposable account, check startup and tray apps at sign-in, choose **Restore Windows Explorer at next sign-in**, and verify the native desktop and taskbar after signing back in.
+Run `cargo test --locked --test shell -- --ignored --nocapture` on an interactive Windows host. It starts the shell on a separate, never activated desktop without changing the sign-in policy. It tests tray callbacks, notifications, repeated corner drags, desktop switching and opening a native folder menu. Use a release build for timings. The reported samples time synthetic mouse messages and painting, excluding physical input and monitor latency. The test does not simulate a full account logon. For a real recovery test, use a disposable account, check startup and tray apps at sign-in, choose **Restore Windows Explorer at next sign-in**, and verify the native desktop and taskbar after signing back in.
 
 ## Preview limits
 

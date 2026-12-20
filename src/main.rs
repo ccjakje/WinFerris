@@ -1206,6 +1206,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 tray::finish(NIN_BALLOONTIMEOUT);
                 0
             }
+            WM_TIMER
+                if resize::active().is_some()
+                    && ((k == MANAGER && w == 3)
+                        || (k == DOCK && matches!(w, 24 | 26))
+                        || k == TRAY && w == 1) =>
+            {
+                0
+            }
             WM_TIMER if w == 19 => {
                 STATE.with(|s| {
                     if let Ok(mut s) = s.try_borrow_mut() {
@@ -1874,6 +1882,9 @@ fn main() {
         SetTimer(state(|s| s.win[DOCK]), 24, 450, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if resize::handle_input(&msg) {
+                continue;
+            }
             let edit = state(|s| s.editor);
             if !edit.is_null() {
                 if edit == msg.hwnd
