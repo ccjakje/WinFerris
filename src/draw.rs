@@ -183,6 +183,7 @@ impl Renderer {
 thread_local! {static GPU:RefCell<Option<Renderer>>=const{RefCell::new(None)};}
 pub struct Canvas<'a> {
     renderer: &'a Renderer,
+    assets: &'a HashMap<String, String>,
     pub w: i32,
     pub h: i32,
     pub progress: f32,
@@ -323,9 +324,18 @@ impl Canvas<'_> {
         self.text(r, s, 17, WHITE, true)
     }
     pub fn icon(&self, x: i32, y: i32, n: i32, path: &str) {
+        let original = path;
+        let path = self
+            .assets
+            .get(&path.to_lowercase())
+            .map_or(path, String::as_str);
         unsafe {
             let g = self.renderer;
-            if let Some(b) = g.bitmap(path, n).or_else(|| g.bitmap("stock:2", n)) {
+            if let Some(b) = g
+                .bitmap(path, n)
+                .or_else(|| g.bitmap(original, n))
+                .or_else(|| g.bitmap("stock:2", n))
+            {
                 g.target.DrawBitmap(
                     &b,
                     Some(&R(x, y, n, n).rect()),
@@ -367,24 +377,25 @@ pub unsafe fn paint(hwnd: HWND, k: usize, s: &mut State) {
                 });
                 let opacity = if !s.glass[k] {
                     1.
-                } else if k == FILES {
-                    0.82
-                } else if k == MANAGER {
-                    0.57
                 } else {
-                    0.74
+                    [0.54, 0.35, 0.80][s.bar.opacity]
                 };
                 g.target.Clear(Some(&color(0x202022, opacity)));
                 let mut c = Canvas {
                     progress,
                     renderer: g,
+                    assets: &s.icons,
                     w,
                     h,
                     mouse: s.mouse[k],
                     hits: vec![],
                 };
                 ui::render(&mut c, k, s);
-                s.hits[k] = c.hits;
+                if k == DOCK || k == TRAY {
+                    s.bar.hits.insert(hwnd, c.hits);
+                } else {
+                    s.hits[k] = c.hits;
+                }
                 g.target.EndDraw(None, None)
             });
             if result.is_err() {

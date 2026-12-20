@@ -15,11 +15,14 @@ use windows_sys::Win32::{
         Controls::MARGINS, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*,
     },
 };
+mod dock;
 mod draw;
 mod inventory;
 mod manager;
 mod metrics;
 const MANAGER: usize = 6;
+const SURFACE: usize = 7;
+const COUNT: usize = 8;
 mod system;
 mod ui;
 use draw::*;
@@ -35,6 +38,17 @@ enum Action {
     Show(usize),
     Files,
     ReloadPins,
+    DockItem(usize),
+    Focus(dock::Window),
+    PinApp(String, bool),
+    CloseGroup(Vec<dock::Window>),
+    End(dock::Window, String),
+    Browser(String, &'static str),
+    Settings,
+    Preference(usize),
+    HidePopup,
+    More,
+
     Run(String),
     Open(String),
     Back,
@@ -63,6 +77,10 @@ enum Action {
     Pick(String),
     RunTask,
     CloseApp,
+    Desktop,
+    DeskRefresh,
+    DeskSort,
+    DeskView,
     Tasks,
     Reveal,
     Props,
@@ -72,18 +90,28 @@ enum Action {
 #[derive(Default)]
 struct State {
     manager: manager::Manager,
-    win: [HWND; 7],
+    standalone: bool,
+    desktop: Vec<(String, String, bool)>,
+    desk_offset: usize,
+    desk_selection: String,
+    desk_menu: bool,
+    large_desktop: bool,
+    reverse_desktop: bool,
+    run_mode: bool,
+    win: [HWND; COUNT],
     entering: Option<std::time::Instant>,
-    motion: [Option<std::time::Instant>; 7],
-    glass: [bool; 7],
+    motion: [Option<std::time::Instant>; COUNT],
+    glass: [bool; COUNT],
 
-    mouse: [(i32, i32); 7],
-    hits: [Vec<(R, Action)>; 7],
+    mouse: [(i32, i32); COUNT],
+    hits: [Vec<(R, Action)>; COUNT],
     folders: Vec<String>,
     drives: Vec<(String, String, u64, u64)>,
     pins: Vec<Pin>,
-    dock: Vec<Pin>,
+    bar: dock::Dock,
+    icons: std::collections::HashMap<String, String>,
     dock_offset: usize,
+    menu_offset: usize,
     loading: bool,
     pin_error: bool,
     pending: Option<std::sync::mpsc::Receiver<Option<StartLayout>>>,
@@ -104,6 +132,20 @@ struct State {
     restore: Option<RECT>,
 }
 impl State {
+    fn load_desktop(&mut self) {
+        self.desktop = list(&self.folders[0]).unwrap_or_default();
+        self.desktop
+            .extend(list(&known(&FOLDERID_PublicDesktop)).unwrap_or_default());
+        self.desktop
+            .retain(|(n, _, _)| !n.eq_ignore_ascii_case("desktop.ini"));
+        self.desktop
+            .sort_by_cached_key(|e| (!e.2, e.0.to_lowercase()));
+        if self.reverse_desktop {
+            self.desktop.reverse();
+        }
+        self.desk_offset = 0;
+        self.desk_selection.clear();
+    }
     fn matches(&self) -> impl Iterator<Item = &(String, String)> {
         let q = self.search.to_lowercase();
         self.apps
@@ -156,11 +198,17 @@ fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
     STATE.with(|s| f(&mut s.borrow_mut()))
 }
 fn redraw(h: HWND) {
+    if h.is_null() {
+        return;
+    }
     unsafe {
         InvalidateRect(h, null(), 0);
     }
 }
 fn animate(h: HWND, k: usize) {
+    if h.is_null() {
+        return;
+    }
     unsafe {
         let mut enabled = 0i32;
         if SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0) != 0
@@ -203,10 +251,6 @@ fn work() -> RECT {
         r
     }
 }
-fn dock_slots() -> usize {
-    let r = work();
-    ((r.right - r.left - 690) / 46).max(1) as usize
-}
 fn refresh_pins() {
     unsafe {
         if state(|s| s.loading) {
@@ -215,7 +259,7 @@ fn refresh_pins() {
         let (tx, rx) = std::sync::mpsc::channel();
         let h = state(|s| {
             s.loading = true;
-            s.dock = taskbar();
+            s.bar.reload();
             s.dock_offset = 0;
             s.pending = Some(rx);
             s.win[DOCK]
@@ -230,8 +274,10 @@ fn refresh_pins() {
 fn pin_rows(height: i32) -> usize {
     ((height - 290) / 85).clamp(1, 4) as usize
 }
-fn layout() -> [R; 7] {
-    let r = work();
+fn layout() -> [R; COUNT] {
+    layout_on(work())
+}
+fn layout_on(r: RECT) -> [R; COUNT] {
     let w = r.right - r.left;
     let h = r.bottom - r.top;
     let center = (r.left + r.right) / 2;
@@ -240,17 +286,31 @@ fn layout() -> [R; 7] {
     let mw = (w - 24).min(1280);
     let mh = (h - 96).min(1000);
     let sh = (h - 108).min(666);
-    let dw = 20 + 46 * (3 + state(|s| s.dock.len().min(dock_slots())) as i32);
+    let dw = state(|s| 158 + s.bar.width() * s.bar.groups.len().min(s.bar.slots(w)) as i32);
+    let (floating, bh) = state(|s| (s.bar.floating, s.bar.pixels()));
+    let taskbar = if floating {
+        R(center - dw / 2, r.bottom - bh - 12, dw, bh)
+    } else {
+        R(r.left, r.bottom - bh, w, bh)
+    };
     let tx = r.right - 240;
-    let ty = r.bottom - if center + dw / 2 + 8 > tx { 146 } else { 74 };
+    let ty = r.bottom
+        - if !floating {
+            bh
+        } else if center + dw / 2 + 8 > tx {
+            2 * bh + 20
+        } else {
+            bh + 12
+        };
     [
         R(center - fw / 2, r.top + (h - 74 - fh) / 2, fw, fh),
-        R(center - dw / 2, r.bottom - 74, dw, 60),
-        R(tx, ty, 224, 60),
-        R(center - 316, r.bottom - 90 - sh, 632, sh),
+        taskbar,
+        R(tx, ty, 224, bh),
+        R(center - 316, taskbar.1 - 12 - sh, 632, sh),
         R(r.right - 438, ty - 14 - 474, 422, 474),
-        R(0, 0, 284, 248),
+        R(0, 0, 284, 290),
         R(center - mw / 2, r.top + (h - 74 - mh) / 2, mw, mh),
+        R(r.left, r.top, w, h),
     ]
 }
 fn resize_start(h: HWND) {
@@ -258,9 +318,11 @@ fn resize_start(h: HWND) {
         if IsWindowVisible(h) == 0 {
             return;
         }
-        let mut r = layout()[START];
+        let mut r = layout_on(area(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)))[START];
         let height = state(|s| {
-            if s.all || !s.search.is_empty() {
+            if s.run_mode {
+                220
+            } else if s.all || !s.search.is_empty() {
                 r.3
             } else {
                 r.3.min(312 + s.pins.len().div_ceil(5).max(1) as i32 * 85)
@@ -295,12 +357,14 @@ fn popup(k: usize) {
         }
         if k == START {
             state(|s| {
+                s.run_mode = false;
                 s.search.clear();
                 s.scroll_start = 0;
                 s.all = false;
             })
         }
-        let mut r = layout()[k];
+        let screen = pointer_area();
+        let mut r = layout_on(screen)[k];
         if k == START {
             let rows = state(|s| s.pins.len().div_ceil(5).max(1)) as i32;
             let nh = r.3.min(312 + rows * 85);
@@ -310,13 +374,28 @@ fn popup(k: usize) {
             r.2 = 550;
         }
         if k == MENU {
-            if state(|s| s.selected.is_empty()) {
-                r.3 = 166;
+            if state(|s| s.desk_menu) {
+                r.3 = 235;
+                r.2 = 310;
+            } else if let Some(height) =
+                state(|s| (!s.bar.menu.is_empty()).then(|| dock::height(&s.bar.menu)))
+            {
+                r.3 = height;
+                r.2 = 294;
+            } else if state(|s| s.selected.is_empty()) {
+                r.3 = 202;
                 r.2 = 242;
             }
             let mut p = POINT::default();
             GetCursorPos(&mut p);
-            let a = work();
+            let a = screen;
+            r.3 = r.3.min(a.bottom - a.top);
+            r.2 = r.2.min(a.right - a.left);
+            let dock_menu = state(|s| s.selected.is_empty() && !s.desk_menu);
+            if dock_menu {
+                p.x -= r.2 / 2;
+                p.y = layout_on(a)[DOCK].1 - 8 - r.3;
+            }
             r.0 = p.x.clamp(a.left, a.right - r.2);
             r.1 = p.y.clamp(a.top, a.bottom - r.3);
         }
@@ -331,7 +410,7 @@ fn action(k: usize, a: Action, x: i32) {
         use Action::*;
         let wins = state(|s| s.win);
         let h = wins[if k == MANAGER { MANAGER } else { FILES }];
-        if (START..=MENU).contains(&k) && !matches!(a, All | Volume | Media(_)) {
+        if (START..=MENU).contains(&k) && !matches!(a, All | Volume | Media(_) | Preference(_)) {
             ShowWindow(wins[k], SW_HIDE);
         }
         let navigation = k == FILES && matches!(a, Back | Forward | Up | Refresh | Open(_));
@@ -366,10 +445,9 @@ fn action(k: usize, a: Action, x: i32) {
             ClearHistory => state(|s| s.manager.clear_history()),
             ToggleSidebar => state(|s| s.manager.collapsed = !s.manager.collapsed),
             RunTask => {
-                keybd_event(VK_LWIN as u8, 0, 0, 0);
-                keybd_event(b'R', 0, 0, 0);
-                keybd_event(b'R', 0, KEYEVENTF_KEYUP, 0);
-                keybd_event(VK_LWIN as u8, 0, KEYEVENTF_KEYUP, 0);
+                popup(START);
+                state(|s| s.run_mode = true);
+                resize_start(wins[START]);
             }
             Eco => manager::efficiency(h),
             DetailsIO => {
@@ -377,6 +455,9 @@ fn action(k: usize, a: Action, x: i32) {
                     state(|s| s.manager.remote = None)
                 } else {
                     let remote = metrics::Channel::launch(h);
+                    if remote.is_none() {
+                        MessageBoxW(h,wide("Monitoring was not started. Windows requires administrator approval for per-process disk and network events.").as_ptr(),wide("WinRust Task Manager").as_ptr(),MB_OK);
+                    }
                     state(|s| s.manager.remote = remote);
                 }
             }
@@ -400,8 +481,8 @@ fn action(k: usize, a: Action, x: i32) {
                     };
                     restore.take().unwrap_or_else(|| {
                         *restore = Some(rect);
-                        let mut r = work();
-                        r.bottom -= 84;
+                        let mut r = area(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST));
+                        r.bottom -= s.bar.reserved();
                         r
                     })
                 });
@@ -429,12 +510,57 @@ fn action(k: usize, a: Action, x: i32) {
                 });
                 resize_start(wins[START]);
             }
-            Show(i) => popup(i),
+            Show(i) => {
+                if IsWindowVisible(wins[i]) != 0 {
+                    ShowWindow(wins[i], SW_HIDE);
+                } else {
+                    popup(i)
+                }
+            }
             Files => {
                 ShowWindow(h, SW_RESTORE);
                 SetForegroundWindow(h);
             }
             ReloadPins => refresh_pins(),
+            DockItem(i) => dock::click(i, false),
+            Focus(w) => w.activate(false),
+            PinApp(path, on) => dock::change(6, Some((path, on))),
+            CloseGroup(group) => {
+                for win in group {
+                    win.close();
+                }
+            }
+            End(w, path) => dock::end(w, path),
+            Settings => dock::settings(),
+            Preference(option) => dock::change(option, None),
+            HidePopup => {}
+            More => {
+                let (path, bg) = state(|s| {
+                    if s.desk_menu {
+                        (s.folders[0].clone(), true)
+                    } else {
+                        (s.selected.clone(), s.dir == s.selected)
+                    }
+                });
+                system::native_menu(h, &path, bg);
+                state(|s| {
+                    s.load(s.dir.clone());
+                    if s.standalone {
+                        s.load_desktop();
+                        redraw(s.win[SURFACE]);
+                    }
+                });
+            }
+            Browser(path, args) => {
+                ShellExecuteW(
+                    h,
+                    null(),
+                    wide(&path).as_ptr(),
+                    wide(args).as_ptr(),
+                    null(),
+                    SW_SHOWNORMAL,
+                );
+            }
             Run(p) if k == START && p == manager::executable() => action(k, Manager, x),
             Run(p) => launch(&p, None),
             Open(p) => {
@@ -462,12 +588,20 @@ fn action(k: usize, a: Action, x: i32) {
                 keybd_event(v, 0, 0, 0);
                 keybd_event(v, 0, KEYEVENTF_KEYUP, 0);
             }
-            Tasks => {
-                keybd_event(VK_LWIN as u8, 0, 0, 0);
-                keybd_event(VK_TAB as u8, 0, 0, 0);
-                keybd_event(VK_TAB as u8, 0, KEYEVENTF_KEYUP, 0);
-                keybd_event(VK_LWIN as u8, 0, KEYEVENTF_KEYUP, 0);
+            Desktop => dock::desktop(),
+            DeskRefresh | DeskSort | DeskView => {
+                state(|s| {
+                    if matches!(a, DeskSort) {
+                        s.reverse_desktop = !s.reverse_desktop;
+                    }
+                    if matches!(a, DeskView) {
+                        s.large_desktop = !s.large_desktop;
+                    }
+                    s.load_desktop();
+                });
+                redraw(wins[SURFACE]);
             }
+            Tasks => dock::switcher(),
             Copy => copy_path(h, &state(|s| s.selected.clone())),
             Terminal => {
                 let p = state(|s| s.selected.clone());
@@ -478,6 +612,16 @@ fn action(k: usize, a: Action, x: i32) {
                     path.parent().unwrap_or(path)
                 };
                 launch(&system::terminal(), dir.to_str());
+            }
+            Reveal if state(|s| s.standalone) => {
+                let p = state(|s| s.selected.clone());
+                let path = Path::new(&p);
+                let dir = if path.is_dir() {
+                    path
+                } else {
+                    path.parent().unwrap_or(path)
+                };
+                action(k, Open(dir.display().to_string()), x)
             }
             Reveal => {
                 let p = state(|s| s.selected.clone());
@@ -513,7 +657,10 @@ fn input(k: usize, msg: &MSG) {
         let y = (msg.lParam >> 16) as i16 as i32;
         let hit = || {
             state(|s| {
-                s.hits[k]
+                s.bar
+                    .hits
+                    .get(&h)
+                    .unwrap_or(&s.hits[k])
                     .iter()
                     .rev()
                     .find(|e| e.0.contains(x, y))
@@ -521,6 +668,43 @@ fn input(k: usize, msg: &MSG) {
             })
         };
         match msg.message {
+            WM_MBUTTONUP if k == DOCK => {
+                if let Some(Action::DockItem(i)) = hit()
+                    && let Some(a) = state(|s| s.bar.groups.get(i).map(dock::launcher))
+                {
+                    action(k, a, x)
+                }
+            }
+            WM_LBUTTONDBLCLK if k == SURFACE => {
+                if let Some(Action::Open(p)) = hit()
+                    && state(|s| s.desk_selection == p)
+                {
+                    action(k, Action::Open(p), x)
+                }
+            }
+            WM_LBUTTONDOWN if k == SURFACE => {
+                let path = match hit() {
+                    Some(Action::Open(p)) => p,
+                    _ => String::new(),
+                };
+                state(|s| s.desk_selection = path);
+                redraw(h);
+            }
+            WM_RBUTTONUP if k == SURFACE => {
+                let item = hit();
+                state(|s| {
+                    s.bar.menu.clear();
+                    s.desk_menu = item.is_none();
+                    s.selected = match item {
+                        Some(Action::Open(p)) => p,
+                        _ => String::new(),
+                    };
+                    s.desk_selection = s.selected.clone();
+                });
+                redraw(h);
+                popup(MENU);
+            }
+            WM_LBUTTONDBLCLK if k == DOCK => {}
             WM_LBUTTONDBLCLK if (k == FILES || k == MANAGER) && y < 30 && hit().is_none() => {
                 action(k, Action::Max, x)
             }
@@ -528,7 +712,7 @@ fn input(k: usize, msg: &MSG) {
                 if let Some(Action::Open(p)) = hit()
                     && !p.is_empty()
                     && state(|s| s.selected == p)
-                    && !Path::new(&p).is_dir()
+                    && x >= 164
                 {
                     action(k, Action::Open(p), x)
                 }
@@ -537,7 +721,7 @@ fn input(k: usize, msg: &MSG) {
                 if k == FILES
                     && let Some(Action::Open(p)) = hit()
                     && !p.is_empty()
-                    && !Path::new(&p).is_dir()
+                    && x >= 164
                 {
                     state(|s| s.selected = p);
                     redraw(h);
@@ -545,13 +729,24 @@ fn input(k: usize, msg: &MSG) {
                 }
                 if let Some(a) = hit() {
                     action(k, a, x)
+                } else if k == FILES && x >= 164 && y >= 78 {
+                    state(|s| s.selected.clear());
+                    redraw(h);
                 } else if (k == FILES || k == MANAGER) && y < 42 {
                     ReleaseCapture();
                     SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
                 }
             }
             WM_RBUTTONUP if k == DOCK || k == TRAY => {
-                state(|s| s.selected.clear());
+                if let Some(Action::DockItem(i)) = hit() {
+                    dock::click(i, true);
+                    return;
+                }
+                state(|s| {
+                    s.desk_menu = false;
+                    s.bar.menu.clear();
+                    s.selected.clear()
+                });
                 popup(MENU)
             }
             WM_RBUTTONUP if k == FILES => {
@@ -561,7 +756,11 @@ fn input(k: usize, msg: &MSG) {
                     _ => return,
                 };
                 if !path.is_empty() {
-                    state(|s| s.selected = path);
+                    state(|s| {
+                        s.desk_menu = false;
+                        s.bar.menu.clear();
+                        s.selected = path
+                    });
                     redraw(h);
                     popup(MENU)
                 }
@@ -570,7 +769,10 @@ fn input(k: usize, msg: &MSG) {
                 let hover_changed = state(|s| {
                     let old = s.mouse[k];
                     s.mouse[k] = (x, y);
-                    s.hits[k]
+                    s.bar
+                        .hits
+                        .get(&h)
+                        .unwrap_or(&s.hits[k])
                         .iter()
                         .any(|(r, _)| r.contains(old.0, old.1) != r.contains(x, y))
                 });
@@ -596,10 +798,15 @@ fn input(k: usize, msg: &MSG) {
                 let d: isize = if (msg.wParam >> 16) as i16 > 0 { -3 } else { 3 };
                 state(|s| {
                     if k == DOCK {
-                        s.dock_offset = s
-                            .dock_offset
-                            .saturating_add_signed(d.signum())
-                            .min(s.dock.len().saturating_sub(dock_slots()));
+                        redraw(s.win[DOCK]);
+                        for &(other, _) in &s.bar.mirrors {
+                            redraw(other);
+                        }
+                        s.dock_offset = s.dock_offset.saturating_add_signed(d.signum()).min(
+                            s.bar.groups.len().saturating_sub(
+                                s.bar.slots(pointer_area().right - pointer_area().left),
+                            ),
+                        );
                     } else if k == START {
                         let mut r = RECT::default();
                         GetClientRect(h, &mut r);
@@ -615,6 +822,23 @@ fn input(k: usize, msg: &MSG) {
                                 .saturating_add_signed(d.signum())
                                 .min(s.pins.len().div_ceil(5).saturating_sub(pin_rows(r.bottom)))
                         }
+                    } else if k == SURFACE {
+                        let mut r = RECT::default();
+                        GetClientRect(h, &mut r);
+                        let (_, _, capacity) = ui::desktop_grid(s, r.right, r.bottom);
+                        s.desk_offset = s
+                            .desk_offset
+                            .saturating_add_signed(d)
+                            .min(s.desktop.len().saturating_sub(capacity));
+                    } else if k == MENU {
+                        let mut r = RECT::default();
+                        GetClientRect(h, &mut r);
+                        let max = s
+                            .bar
+                            .menu
+                            .len()
+                            .saturating_sub(((r.bottom - 14) / 33).max(1) as usize);
+                        s.menu_offset = s.menu_offset.saturating_add_signed(d).min(max);
                     } else if k == MANAGER {
                         let mut r = RECT::default();
                         GetClientRect(h, &mut r);
@@ -648,6 +872,17 @@ fn input(k: usize, msg: &MSG) {
                 {
                     action(k, Action::Copy, x)
                 }
+                VK_ESCAPE if k == SURFACE => {
+                    state(|s| s.desk_selection.clear());
+                    redraw(h);
+                }
+                VK_F5 if k == SURFACE => action(k, Action::DeskRefresh, x),
+                VK_RETURN if k == SURFACE => {
+                    let p = state(|s| s.desk_selection.clone());
+                    if !p.is_empty() {
+                        action(k, Action::Open(p), x);
+                    }
+                }
                 VK_ESCAPE => {
                     if k == MANAGER && state(|s| !s.manager.query.is_empty()) {
                         state(|s| {
@@ -669,6 +904,16 @@ fn input(k: usize, msg: &MSG) {
                     action(k, Action::Refresh, x)
                 }
                 VK_F5 if k == FILES => action(k, Action::Refresh, x),
+                VK_RETURN if k == START && state(|s| s.run_mode) => {
+                    let value = state(|s| s.search.trim().trim_matches('"').to_owned());
+                    if !value.is_empty() {
+                        if Path::new(&value).is_dir() {
+                            action(k, Action::Open(value), x)
+                        } else {
+                            action(k, Action::Run(value), x)
+                        }
+                    }
+                }
                 VK_RETURN if k == START => {
                     let p = state(|s| {
                         if s.search.is_empty() && !s.all {
@@ -683,6 +928,9 @@ fn input(k: usize, msg: &MSG) {
                 }
                 VK_RETURN if k == FILES => {
                     if let Some(p) = state(|s| {
+                        if s.dir.is_empty() && !s.selected.is_empty() {
+                            return Some(s.selected.clone());
+                        }
                         s.filtered()
                             .find(|e| {
                                 e.1 == s.selected || (!s.filter.is_empty() && s.selected.is_empty())
@@ -733,6 +981,15 @@ fn input(k: usize, msg: &MSG) {
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         let k = GetWindowLongPtrW(h, GWLP_USERDATA) as usize;
+        if k == FILES
+            && matches!(
+                m,
+                WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR
+            )
+            && let Some(result) = system::menu_event(m, w, l)
+        {
+            return result;
+        }
         match m {
             WM_DWMCOLORIZATIONCOLORCHANGED | WM_THEMECHANGED => {
                 border(h, k);
@@ -770,6 +1027,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 0
             }
             WM_ERASEBKGND => 1,
+            WM_CLOSE if k == SURFACE => 0,
+            WM_WINDOWPOSCHANGING if k == SURFACE && l != 0 => {
+                let pos = &mut *(l as *mut WINDOWPOS);
+                pos.hwndInsertAfter = HWND_BOTTOM;
+                0
+            }
             WM_CLOSE => {
                 if k == DOCK || k == TRAY {
                     PostQuitMessage(0)
@@ -796,11 +1059,44 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 0
             }
             WM_TIMER if k == TRAY => {
-                let windows = state(|s| s.win);
+                let Some(windows) = STATE.with(|s| s.try_borrow().ok().map(|s| s.win)) else {
+                    return 0;
+                };
+                redraw(windows[DOCK]);
                 for i in [FILES, MANAGER] {
                     border(windows[i], i);
                 }
                 redraw(h);
+                0
+            }
+            WM_HOTKEY if k == DOCK => {
+                let cmd = match w {
+                    1 => Action::Files,
+                    2 => Action::RunTask,
+                    3 => Action::Desktop,
+                    _ => Action::Show(START),
+                };
+                action(DOCK, cmd, 0);
+                0
+            }
+            WM_MOUSEACTIVATE if k == DOCK || k == TRAY => MA_NOACTIVATE as isize,
+            WM_TIMER if k == DOCK && w == 25 => {
+                redraw(h);
+                0
+            }
+            WM_TIMER if k == DOCK && w == 24 => {
+                if STATE.with(|s| s.try_borrow_mut().is_ok()) {
+                    dock::tick();
+                }
+                0
+            }
+            n if n == WM_APP + 9 => {
+                MessageBoxW(
+                    h,
+                    wide("Could not save preferences").as_ptr(),
+                    wide("WinRust").as_ptr(),
+                    MB_OK,
+                );
                 0
             }
             WM_TIMER if k == DOCK && w == 23 => {
@@ -819,6 +1115,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                         if let Some(pins) = result {
                             s.pins = pins.pins;
                             s.apps = pins.apps;
+                            s.icons = pins.icons;
+                            draw::shutdown();
+                            redraw(h);
+                            for &(other, _) in &s.bar.mirrors {
+                                redraw(other);
+                            }
                             s.scroll_start = 0;
                         }
                         KillTimer(h, 23);
@@ -840,14 +1142,20 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 0
             }
             WM_APP => {
+                sync_monitors();
                 let wins = state(|s| s.win);
                 for i in [FILES, MANAGER] {
                     border(wins[i], i);
                     redraw(wins[i]);
                 }
+                if !wins[SURFACE].is_null() {
+                    let R(x, y, w, b) = layout()[SURFACE];
+                    SetWindowPos(wins[SURFACE], HWND_BOTTOM, x, y, w, b, SWP_NOACTIVATE);
+                    redraw(wins[SURFACE]);
+                }
                 for i in [DOCK, TRAY] {
                     let r = layout()[i];
-                    SetWindowPos(wins[i], HWND_TOPMOST, r.0, r.1, r.2, r.3, SWP_NOACTIVATE);
+                    position_panel(wins[i], i, r);
                     redraw(wins[i]);
                 }
                 0
@@ -895,6 +1203,124 @@ unsafe fn enable_blur(h: HWND) -> bool {
         ) != 0
     }
 }
+fn setup_window(h: HWND, k: usize) -> bool {
+    unsafe {
+        SetWindowLongPtrW(h, GWLP_USERDATA, k as isize);
+        let attr = |id: i32, v: u32| DwmSetWindowAttribute(h, id as u32, (&raw const v).cast(), 4);
+        attr(DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
+        attr(DWMWA_WINDOW_CORNER_PREFERENCE, 2);
+        border(h, k);
+        DwmExtendFrameIntoClientArea(
+            h,
+            &MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            },
+        ) >= 0
+            && (enable_blur(h) || attr(DWMWA_SYSTEMBACKDROP_TYPE, 3) >= 0)
+    }
+}
+fn area(m: HMONITOR) -> RECT {
+    unsafe {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(m, &mut info) != 0 {
+            info.rcWork
+        } else {
+            work()
+        }
+    }
+}
+fn pointer_area() -> RECT {
+    unsafe {
+        let mut p = POINT::default();
+        GetCursorPos(&mut p);
+        area(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST))
+    }
+}
+fn position_panel(h: HWND, k: usize, R(x, y, w, b): R) {
+    unsafe {
+        let floating = state(|s| s.bar.floating);
+        if k == TRAY && !floating {
+            ShowWindow(h, SW_HIDE);
+            return;
+        }
+        let corners: u32 = if floating { 2 } else { 1 };
+        DwmSetWindowAttribute(
+            h,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&raw const corners).cast(),
+            4,
+        );
+        SetWindowPos(h, HWND_TOPMOST, x, y, w, b, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+}
+fn sync_monitors() {
+    unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> i32 {
+        unsafe {
+            let r = area(m);
+            let primary = work();
+            if (r.left, r.top) != (primary.left, primary.top) {
+                (*(l as *mut Vec<RECT>)).push(r);
+            }
+            1
+        }
+    }
+    unsafe {
+        let mut areas = Vec::<RECT>::new();
+        if !state(|s| s.bar.primary_only) {
+            EnumDisplayMonitors(null_mut(), null(), Some(collect), (&raw mut areas) as isize);
+        }
+        let mut mirrors = state(|s| std::mem::take(&mut s.bar.mirrors));
+        while mirrors.len() > areas.len() * 2 {
+            let h = mirrors.pop().unwrap().0;
+            state(|s| s.bar.hits.remove(&h));
+            DestroyWindow(h);
+        }
+        for (i, r) in areas.into_iter().enumerate() {
+            let rects = layout_on(r);
+            for k in [DOCK, TRAY] {
+                let ix = i * 2 + k - DOCK;
+                let R(x, y, w, b) = rects[k];
+                if mirrors.len() == ix {
+                    let h = CreateWindowExW(
+                        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                        wide("WinRust.Desktop.v1").as_ptr(),
+                        wide("WinRust secondary").as_ptr(),
+                        WS_POPUP,
+                        x,
+                        y,
+                        w,
+                        b,
+                        null_mut(),
+                        null_mut(),
+                        GetModuleHandleW(null()),
+                        null(),
+                    );
+                    if h.is_null() {
+                        break;
+                    }
+                    setup_window(h, k);
+                    if k == DOCK {
+                        SetTimer(h, 25, 10000, None);
+                    } else if k == TRAY {
+                        SetTimer(h, 1, 10000, None);
+                    }
+                    mirrors.push((h, k));
+                }
+                if let Some(&(h, _)) = mirrors.get(ix) {
+                    position_panel(h, k, rects[k]);
+                    redraw(h);
+                }
+            }
+        }
+        state(|s| s.bar.mirrors = mirrors);
+    }
+}
 fn main() {
     if let Some(token) = std::env::args()
         .nth(1)
@@ -906,11 +1332,37 @@ fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
         CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        let preview = std::env::args().any(|a| a == "--smoke")
+            && std::env::args().any(|a| a == "--desktop-preview");
+        let supervised = std::env::args().nth(1).as_deref() == Some("--shell");
+        let standalone = std::env::args().nth(1).as_deref() == Some("--shell-session")
+            && GetShellWindow().is_null();
         let class = wide("WinRust.Desktop.v1");
         let existing = FindWindowW(class.as_ptr(), wide("WinRust").as_ptr());
         if !existing.is_null() {
             ShowWindow(existing, SW_RESTORE);
             SetForegroundWindow(existing);
+            return;
+        }
+        if supervised {
+            if !GetShellWindow().is_null()
+                || !FindWindowW(wide("Shell_TrayWnd").as_ptr(), null()).is_null()
+            {
+                MessageBoxW(null_mut(),wide("Explorer is already running. Launch WinRust without --shell to run alongside it.").as_ptr(),wide("WinRust").as_ptr(),MB_OK);
+                return;
+            }
+            // Keep a separate recovery process alive even if the UI crashes.
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe)
+                    .arg("--shell-session")
+                    .status();
+            }
+            if GetShellWindow().is_null() {
+                let explorer = Path::new(&known(&FOLDERID_Windows)).join("explorer.exe");
+                if std::process::Command::new(explorer).spawn().is_err() {
+                    MessageBoxW(null_mut(),wide("Explorer could not start. Press Ctrl+Shift+Esc and use Run new task to start explorer.exe.").as_ptr(),wide("WinRust").as_ptr(),MB_OK|MB_ICONERROR);
+                }
+            }
             return;
         }
         let instance = GetModuleHandleW(null());
@@ -927,7 +1379,7 @@ fn main() {
         }
         let mut apps = apps();
         apps.insert(0, ("WinRust Task Manager".into(), manager::executable()));
-        let dock = taskbar();
+
         let folders = [
             FOLDERID_Desktop,
             FOLDERID_Documents,
@@ -940,14 +1392,21 @@ fn main() {
         .map(known)
         .collect();
         state(|s| {
+            s.standalone = standalone;
             s.apps = apps;
-            s.dock = dock;
+            s.bar.read();
             s.folders = folders;
+            if standalone || preview {
+                s.load_desktop();
+            }
             s.drives = drives();
-            s.mouse = [(-1, -1); 7]
+            s.mouse = [(-1, -1); COUNT]
         });
         let smoke = std::env::args().any(|a| a == "--smoke");
         for (k, r) in layout().into_iter().enumerate() {
+            if k == SURFACE && !standalone && !preview {
+                continue;
+            }
             let name = [
                 "WinRust",
                 "WinRust Dock",
@@ -956,11 +1415,20 @@ fn main() {
                 "WinRust Control",
                 "WinRust Menu",
                 "WinRust Task Manager",
+                "WinRust Desktop",
             ][k];
-            let ex = if k == FILES || k == MANAGER {
+            let ex = if k == SURFACE {
+                WS_EX_TOOLWINDOW
+            } else if k == FILES || k == MANAGER {
                 WS_EX_APPWINDOW
             } else {
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+                WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | if k == DOCK || k == TRAY {
+                        WS_EX_NOACTIVATE
+                    } else {
+                        0
+                    }
             };
             let h = CreateWindowExW(
                 ex,
@@ -984,28 +1452,29 @@ fn main() {
             if h.is_null() {
                 panic!("CreateWindow {}", GetLastError())
             }
-            SetWindowLongPtrW(h, GWLP_USERDATA, k as isize);
-            let attr =
-                |id: i32, v: u32| DwmSetWindowAttribute(h, id as u32, (&raw const v).cast(), 4);
-            attr(DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
-            attr(DWMWA_WINDOW_CORNER_PREFERENCE, 2);
-            border(h, k);
-            let glass = DwmExtendFrameIntoClientArea(
-                h,
-                &MARGINS {
-                    cxLeftWidth: -1,
-                    cxRightWidth: -1,
-                    cyTopHeight: -1,
-                    cyBottomHeight: -1,
-                },
-            ) >= 0
-                && (enable_blur(h) || attr(DWMWA_SYSTEMBACKDROP_TYPE, 3) >= 0);
-
+            let glass = if k == SURFACE {
+                SetWindowLongPtrW(h, GWLP_USERDATA, k as isize);
+                false
+            } else {
+                setup_window(h, k)
+            };
             state(|s| {
                 s.win[k] = h;
                 s.glass[k] = glass
             });
-            if k < START {
+            if k == DOCK || k == TRAY {
+                position_panel(h, k, r);
+            } else if k == SURFACE {
+                SetWindowPos(
+                    h,
+                    HWND_BOTTOM,
+                    r.0,
+                    r.1,
+                    r.2,
+                    r.3,
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                );
+            } else if k < START && !standalone && !preview {
                 ShowWindow(
                     h,
                     if k == FILES {
@@ -1026,18 +1495,42 @@ fn main() {
                 SetTimer(h, 2, 6500, None);
             }
         }
+        if standalone {
+            let h = state(|s| s.win[DOCK]);
+            for (id, key) in [(1, b'E'), (2, b'R'), (3, b'D'), (4, b'S')] {
+                RegisterHotKey(h, id, MOD_WIN | MOD_NOREPEAT, key as u32);
+            }
+        }
         refresh_pins();
+        dock::tick();
+        SetTimer(state(|s| s.win[DOCK]), 24, 450, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            if let Some(k) = state(|s| s.win.iter().position(|&h| h == msg.hwnd)) {
+            if let Some(k) = state(|s| {
+                s.win
+                    .iter()
+                    .position(|&h| !h.is_null() && h == msg.hwnd)
+                    .or_else(|| {
+                        s.bar
+                            .mirrors
+                            .iter()
+                            .find(|(h, _)| *h == msg.hwnd)
+                            .map(|p| p.1)
+                    })
+            }) {
                 input(k, &msg);
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
         state(|s| s.manager.stop());
-        for h in state(|s| s.win) {
+        for (h, _) in state(|s| std::mem::take(&mut s.bar.mirrors)) {
             DestroyWindow(h);
+        }
+        for h in state(|s| s.win) {
+            if !h.is_null() {
+                DestroyWindow(h);
+            }
         }
         draw::shutdown();
         CoUninitialize();
@@ -1084,6 +1577,55 @@ mod tests {
         s.history(true);
         s.navigate(p.join("target").display().to_string());
         assert!(s.forward.is_empty());
+    }
+    #[test]
+    fn single_click_selects_and_double_click_opens_folder() {
+        let path = std::env::current_dir()
+            .unwrap()
+            .join("src")
+            .display()
+            .to_string();
+        state(|s| s.hits[FILES].push((R(180, 120, 350, 28), Action::Open(path.clone()))));
+        let mut msg = MSG {
+            message: WM_LBUTTONDOWN,
+            lParam: (125 << 16) + 220,
+            ..Default::default()
+        };
+        // Exercise selection without opening a native window.
+        input(FILES, &msg);
+        state(|s| {
+            assert_eq!(s.selected, path);
+            assert!(s.dir.is_empty());
+        });
+        msg.message = WM_LBUTTONDBLCLK;
+        input(FILES, &msg);
+        state(|s| {
+            assert_eq!(s.dir, path);
+            assert!(s.selected.is_empty());
+            *s = State::default();
+        });
+    }
+    #[test]
+    fn taskbar_modes() {
+        for left in [0, -1920] {
+            let bounds = RECT {
+                left,
+                top: 0,
+                right: left + 1920,
+                bottom: 1080,
+            };
+            let R(x, y, w, h) = layout_on(bounds)[DOCK];
+            assert_eq!((x, y, w, h), (left, 1040, 1920, 40));
+            for (i, size) in [40, 34, 48, 56].into_iter().enumerate() {
+                state(|s| {
+                    s.bar.height = i;
+                    s.bar.floating = true;
+                });
+                let R(x, y, w, h) = layout_on(bounds)[DOCK];
+                assert_eq!((x + w / 2, y + h, h), (left + 960, 1068, size));
+            }
+            state(|s| *s = State::default());
+        }
     }
     #[test]
     fn edges() {

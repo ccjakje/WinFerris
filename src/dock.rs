@@ -1,0 +1,785 @@
+use super::*;
+use std::collections::HashMap;
+use windows_sys::Win32::System::Threading::*;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Window {
+    pub h: HWND,
+    pub pid: u32,
+    pub title: String,
+}
+impl Window {
+    fn valid(&self) -> bool {
+        unsafe {
+            let mut id = 0;
+            GetWindowThreadProcessId(self.h, &mut id) != 0 && id == self.pid
+        }
+    }
+    pub fn activate(&self, toggle: bool) {
+        unsafe {
+            if !self.valid() {
+                return;
+            }
+            if toggle && GetForegroundWindow() == self.h && IsIconic(self.h) == 0 {
+                ShowWindowAsync(self.h, SW_MINIMIZE);
+            } else {
+                if IsIconic(self.h) != 0 {
+                    ShowWindowAsync(self.h, SW_RESTORE);
+                }
+                SetForegroundWindow(self.h);
+            }
+        }
+    }
+    pub fn close(&self) {
+        unsafe {
+            if self.valid() {
+                PostMessageW(self.h, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+}
+#[derive(Clone, PartialEq)]
+pub struct Group {
+    pub pin: Pin,
+    pub exe: String,
+    pub windows: Vec<Window>,
+    pub pinned: bool,
+}
+fn target(path: &str) -> Option<String> {
+    use windows::{
+        Win32::{
+            System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ},
+            UI::Shell::{IShellLinkW, ShellLink},
+        },
+        core::{Interface, PCWSTR},
+    };
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        file.Load(PCWSTR(wide(path).as_ptr()), STGM_READ).ok()?;
+        let mut buf = [0; 1024];
+        link.GetPath(&mut buf, null_mut(), 0).ok()?;
+        let n = buf.iter().position(|&x| x == 0)?;
+        (n > 0).then(|| String::from_utf16_lossy(&buf[..n]))
+    }
+}
+fn config() -> std::path::PathBuf {
+    Path::new(&known(&FOLDERID_LocalAppData))
+        .join("WinRust")
+        .join("dock.txt")
+}
+#[derive(Default)]
+pub struct Dock {
+    pub groups: Vec<Group>,
+    pub active: HWND,
+    pub opacity: usize,
+    pub size: usize,
+    pub labels: bool,
+    pub floating: bool,
+    pub height: usize,
+    minimized: Vec<Window>,
+    pub hits: HashMap<HWND, Vec<(R, Action)>>,
+    pub primary_only: bool,
+    pub mirrors: Vec<(HWND, usize)>,
+    pub menu: Vec<Item>,
+    overrides: Vec<String>,
+    pins: Vec<Group>,
+    stamp: u64,
+    tick: u32,
+}
+impl Dock {
+    pub fn read(&mut self) {
+        if let Ok(data) = std::fs::read_to_string(config()) {
+            for line in data.lines() {
+                match line {
+                    "labels" => self.labels = true,
+                    "floating" => self.floating = true,
+                    "compact" => self.height = 1,
+                    "standard" => self.height = 2,
+                    "roomy" => self.height = 3,
+                    "primary" => self.primary_only = true,
+                    "glass" => self.opacity = 1,
+                    "solid" => self.opacity = 2,
+                    "small" => self.size = 1,
+                    "large" => self.size = 2,
+                    _ if line.starts_with(['+', '-']) => self.overrides.push(line.into()),
+                    _ => {}
+                }
+            }
+        }
+        self.reload();
+    }
+    fn save(&self, owner: HWND) {
+        if std::env::args().any(|a| a == "--smoke") {
+            return;
+        }
+        let file = config();
+        let data = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            ["default", "compact", "standard", "roomy"][self.height],
+            if self.floating { "floating" } else { "" },
+            ["normal", "glass", "solid"][self.opacity],
+            ["medium", "small", "large"][self.size],
+            if self.labels { "labels" } else { "" },
+            if self.primary_only { "primary" } else { "" },
+            self.overrides.join("\n")
+        );
+        if std::fs::create_dir_all(file.parent().unwrap())
+            .and_then(|_| std::fs::write(file, data))
+            .is_err()
+        {
+            unsafe {
+                PostMessageW(owner, WM_APP + 9, 0, 0);
+            }
+        }
+    }
+    pub fn reload(&mut self) {
+        self.pins.clear();
+        let mut pins = taskbar();
+        for entry in &self.overrides {
+            if let Some(path) = entry.strip_prefix('+')
+                && Path::new(path).is_file()
+            {
+                pins.push(Pin::new(name(path), path.into()));
+            }
+        }
+        for pin in pins {
+            let exe = if is_explorer(&pin.target) {
+                pin.icon.clone()
+            } else {
+                target(&pin.target).unwrap_or_else(|| pin.target.clone())
+            };
+            if self.overrides.iter().any(|e| {
+                e.strip_prefix('-')
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&exe))
+            }) || self
+                .pins
+                .iter()
+                .any(|p| p.exe.eq_ignore_ascii_case(&exe) && pin.target.eq_ignore_ascii_case(&exe))
+            {
+                continue;
+            }
+            self.pins.push(Group {
+                pin,
+                exe,
+                windows: vec![],
+                pinned: true,
+            });
+        }
+    }
+    pub fn pixels(&self) -> i32 {
+        [40, 34, 48, 56][self.height]
+    }
+    pub fn reserved(&self) -> i32 {
+        self.pixels() + if self.floating { 20 } else { 0 }
+    }
+    pub fn width(&self) -> i32 {
+        if self.labels {
+            164
+        } else {
+            [46, 38, 54][self.size]
+        }
+    }
+    pub fn slots(&self, w: i32) -> usize {
+        ((w - 158 - if self.floating { 0 } else { 207 }) / self.width()).max(1) as usize
+    }
+    pub fn origin(&self, w: i32) -> i32 {
+        if self.floating {
+            return 0;
+        }
+        let length = 158 + self.width() * self.groups.len().min(self.slots(w)) as i32;
+        ((w - length) / 2).min(w - 207 - length).max(0)
+    }
+    pub fn update(&mut self, files: HWND, manager: HWND) -> bool {
+        let mut groups = self.pins.clone();
+        let mut paths = HashMap::<u32, String>::new();
+        let mut list = Vec::<Window>::new();
+        unsafe {
+            EnumWindows(Some(visit), (&raw mut list) as isize);
+        }
+        for win in list {
+            let exe = if win.h == files {
+                format!(r"{}\explorer.exe", known(&FOLDERID_Windows))
+            } else if win.h == manager {
+                manager::executable()
+            } else {
+                paths
+                    .entry(win.pid)
+                    .or_insert_with(|| image_path(win.pid))
+                    .clone()
+            };
+            if exe.is_empty() {
+                let pin = Pin {
+                    name: win.title.clone(),
+                    target: String::new(),
+                    icon: "stock:2".into(),
+                };
+                groups.push(Group {
+                    pin,
+                    exe,
+                    windows: vec![win],
+                    pinned: false,
+                });
+                continue;
+            }
+            if let Some(group) = groups.iter_mut().find(|p| p.exe.eq_ignore_ascii_case(&exe)) {
+                group.windows.push(win);
+            } else {
+                let mut pin = Pin::new(name(&exe), exe.clone());
+                if win.h == manager {
+                    pin.name = "WinRust Task Manager".into();
+                    pin.icon = manager::executable();
+                }
+                if win.h == files {
+                    pin.name = "File Explorer".into();
+                }
+                groups.push(Group {
+                    pin,
+                    exe,
+                    windows: vec![win],
+                    pinned: false,
+                });
+            }
+        }
+        groups[self.pins.len()..].sort_by_cached_key(|g| {
+            self.groups
+                .iter()
+                .position(|p| p.exe == g.exe)
+                .unwrap_or(usize::MAX)
+        });
+        let active = unsafe { GetForegroundWindow() };
+        let changed = self.groups != groups || active != self.active;
+        self.groups = groups;
+        self.active = active;
+        changed
+    }
+}
+fn name(path: &str) -> String {
+    Path::new(path)
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into()
+}
+fn image_path(pid: u32) -> String {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return String::new();
+        }
+        let mut buf = [0; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(h);
+        if ok == 0 {
+            String::new()
+        } else {
+            String::from_utf16_lossy(&buf[..len as usize])
+        }
+    }
+}
+unsafe extern "system" fn visit(h: HWND, l: LPARAM) -> i32 {
+    unsafe {
+        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        if IsWindowVisible(h) == 0
+            || h == GetShellWindow()
+            || ex & WS_EX_TOOLWINDOW != 0
+            || (ex & WS_EX_APPWINDOW == 0
+                && (!GetWindow(h, GW_OWNER).is_null() || ex & WS_EX_NOACTIVATE != 0))
+        {
+            return 1;
+        }
+        let mut cloaked = 0u32;
+        DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), 4);
+        if cloaked != 0 {
+            return 1;
+        }
+        let mut buf = [0; 512];
+        let n = GetWindowTextW(h, buf.as_mut_ptr(), 512);
+        if n <= 0 {
+            return 1;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, &mut pid);
+        (*(l as *mut Vec<Window>)).push(Window {
+            h,
+            pid,
+            title: String::from_utf16_lossy(&buf[..n as usize]),
+        });
+        1
+    }
+}
+pub fn tick() {
+    let bounds = pointer_area();
+    let (changed, refresh, h, views) = state(|s| {
+        let d = &mut s.bar;
+        d.tick = d.tick.wrapping_add(1);
+        let mut refresh = false;
+        if d.tick.is_multiple_of(6) {
+            let next = pin_stamp();
+            refresh = d.stamp != 0 && d.stamp != next && !s.loading;
+            if !s.loading || d.stamp == 0 {
+                d.stamp = next;
+            }
+        }
+        let count = d.groups.len();
+        let changed = d.update(s.win[FILES], s.win[MANAGER]);
+        s.dock_offset = s.dock_offset.min(
+            d.groups
+                .len()
+                .saturating_sub(d.slots(bounds.right - bounds.left)),
+        );
+        (
+            count != d.groups.len(),
+            refresh,
+            s.win[DOCK],
+            if changed {
+                d.mirrors.clone()
+            } else {
+                return (false, refresh, null_mut(), vec![]);
+            },
+        )
+    });
+    if refresh {
+        refresh_pins();
+    }
+    if !h.is_null() {
+        if changed {
+            unsafe {
+                PostMessageW(h, WM_APP, 0, 0);
+            }
+        }
+        redraw(h);
+        for (h, _) in views {
+            redraw(h);
+        }
+    }
+}
+fn pin_stamp() -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    system::task_order().hash(&mut hash);
+    for p in [
+        known(&FOLDERID_RoamingAppData)
+            + r"\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar",
+        known(&FOLDERID_LocalAppData)
+            + r"\Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState",
+        known(&FOLDERID_Programs),
+        known(&FOLDERID_CommonPrograms),
+    ] {
+        for f in std::fs::read_dir(p).into_iter().flatten().flatten() {
+            if f.path()
+                .extension()
+                .is_some_and(|s| s == "bin" || s == "lnk")
+                || f.file_type().is_ok_and(|t| t.is_dir())
+            {
+                f.file_name().hash(&mut hash);
+                f.metadata().and_then(|m| m.modified()).ok().hash(&mut hash);
+            }
+        }
+    }
+    hash.finish()
+}
+
+pub struct Item(String, String, Option<Action>);
+fn row(icon: &str, label: &str, a: Action) -> Item {
+    Item(icon.into(), label.into(), Some(a))
+}
+fn line() -> Item {
+    Item(String::new(), String::new(), None)
+}
+pub fn height(items: &[Item]) -> i32 {
+    14 + items
+        .iter()
+        .map(|i| if i.2.is_some() { 33 } else { 9 })
+        .sum::<i32>()
+}
+pub fn menu(c: &mut Canvas, items: &[Item], offset: usize) {
+    let mut y = 7;
+    for Item(icon, label, a) in items.iter().skip(offset) {
+        if let Some(a) = a {
+            c.hit(R(5, y, c.w - 10, 32), a.clone());
+            if icon.chars().count() == 1 {
+                c.text(R(9, y, 33, 32), icon, 16, DIM, true)
+            } else if !icon.is_empty() {
+                c.icon(17, y + 8, 16, icon)
+            }
+            c.text(R(46, y, c.w - 57, 32), label, 13, WHITE, false);
+            y += 33;
+        } else {
+            c.fill(R(10, y + 4, c.w - 20, 1), LINE, 0);
+            y += 9;
+        }
+    }
+}
+pub fn render(c: &mut Canvas, s: &State) {
+    let d = &s.bar;
+    let width = d.width();
+    for (j, g) in d
+        .groups
+        .iter()
+        .skip(s.dock_offset)
+        .take(d.slots(c.w))
+        .enumerate()
+    {
+        let x = d.origin(c.w) + 148 + j as i32 * width;
+        let cy = c.h / 2;
+        let r = R(x, 2, width - 4, c.h - 5);
+        let active = g.windows.iter().any(|w| w.h == d.active);
+        if active {
+            c.fill(r, 0x354151, 8);
+        }
+        if !g.windows.is_empty() {
+            let n = if active { 20 } else { 7 };
+            c.fill(
+                R(x + (r.2 - n) / 2, c.h - 5, n, 3),
+                if active { accent() } else { 0xababaf },
+                2,
+            );
+            if g.windows.len() > 1 {
+                c.fill(R(x + r.2 - 3, cy - 9, 3, 18), DIM, 1);
+            }
+        }
+        c.hit(r, Action::DockItem(j + s.dock_offset));
+        let dy = if r.contains(c.mouse.0, c.mouse.1) {
+            (c.progress * 2.).round() as i32
+        } else {
+            0
+        };
+        let n = ([24, 20, 30][d.size] + 2 * dy).min(c.h - 10);
+        c.icon(
+            x + (if d.labels { 42 } else { r.2 } - n) / 2,
+            cy - n / 2 - dy,
+            n,
+            &g.pin.icon,
+        );
+        if d.labels {
+            c.text(
+                R(x + 43, 0, width - 54, c.h),
+                g.windows.first().map_or(&g.pin.name, |w| &w.title),
+                12,
+                WHITE,
+                false,
+            );
+        }
+    }
+}
+pub fn launcher(g: &Group) -> Action {
+    if g.exe == manager::executable() {
+        Action::Manager
+    } else if name(&g.exe).eq_ignore_ascii_case("explorer") {
+        Action::Files
+    } else {
+        g.pin.action()
+    }
+}
+pub fn click(i: usize, right: bool) {
+    use Action::*;
+    let Some(g) = state(|s| s.bar.groups.get(i).cloned()) else {
+        return;
+    };
+    if !right && g.windows.len() < 2 {
+        if let Some(w) = g.windows.first() {
+            w.activate(true)
+        } else {
+            action(DOCK, launcher(&g), 0)
+        }
+        return;
+    }
+    let mut items = Vec::new();
+    if g.windows.len() > 1 {
+        for w in g.windows.iter() {
+            items.push(row(&g.pin.icon, &w.title, Focus(w.clone())));
+        }
+        items.push(line());
+    }
+    let app = name(&g.exe).to_lowercase();
+    if right {
+        if app == "explorer" {
+            for (i, label) in [
+                (0, "Desktop"),
+                (2, "Downloads"),
+                (1, "Documents"),
+                (3, "Pictures"),
+                (4, "Music"),
+                (5, "Videos"),
+            ] {
+                let p = state(|s| s.folders[i].clone());
+                items.push(row(&p, label, Open(p.clone())));
+            }
+            items.push(line());
+        }
+        if matches!(app.as_str(), "firefox" | "chrome" | "msedge" | "brave") {
+            let firefox = app == "firefox";
+            let private = match app.as_str() {
+                "firefox" => "-private-window",
+                "msedge" => "-inprivate",
+                _ => "--incognito",
+            };
+            for (icon, label, args) in [
+                (
+                    "\u{e710}",
+                    "Open new tab",
+                    if firefox {
+                        "-new-tab about:newtab"
+                    } else {
+                        "chrome://newtab/"
+                    },
+                ),
+                (
+                    "\u{e78b}",
+                    "Open new window",
+                    if firefox {
+                        "-new-window about:blank"
+                    } else {
+                        "--new-window"
+                    },
+                ),
+                ("\u{e72e}", "New private window", private),
+            ] {
+                items.push(row(icon, label, Browser(g.exe.clone(), args)));
+            }
+            items.push(line());
+        }
+    }
+    if !g.exe.is_empty() {
+        items.push(row(&g.pin.icon, &g.pin.name, launcher(&g)));
+    } else if let Some(w) = g.windows.first() {
+        items.push(row(&g.pin.icon, &w.title, Focus(w.clone())));
+    }
+    if right && !g.exe.is_empty() && g.exe != manager::executable() {
+        items.push(row(
+            if g.pinned { "\u{e77a}" } else { "\u{e718}" },
+            if g.pinned {
+                "Unpin from WinRust"
+            } else {
+                "Pin to WinRust"
+            },
+            PinApp(g.exe.clone(), !g.pinned),
+        ));
+    }
+    if right && !g.windows.is_empty() {
+        items.push(line());
+        if !g.exe.is_empty()
+            && !g
+                .exe
+                .to_lowercase()
+                .starts_with(&known(&FOLDERID_Windows).to_lowercase())
+            && app != "explorer"
+            && g.exe != manager::executable()
+            && g.windows.iter().all(|w| w.pid == g.windows[0].pid)
+        {
+            items.push(row(
+                "\u{e711}",
+                "End task",
+                End(g.windows[0].clone(), g.exe.clone()),
+            ));
+        }
+        items.push(row(
+            "\u{e8bb}",
+            if g.windows.len() > 1 {
+                "Close all windows"
+            } else {
+                "Close window"
+            },
+            CloseGroup(g.windows),
+        ));
+    }
+    show(items);
+}
+fn show(items: Vec<Item>) {
+    state(|s| {
+        s.desk_menu = false;
+        s.menu_offset = 0;
+        s.bar.menu = items;
+        s.selected.clear()
+    });
+    popup(MENU);
+}
+pub fn settings() {
+    use Action::*;
+    show(state(|s| {
+        let d = &s.bar;
+        vec![
+            row(
+                "\u{e7f4}",
+                if d.floating {
+                    "Taskbar     Floating & rounded"
+                } else {
+                    "Taskbar     Windows"
+                },
+                Preference(4),
+            ),
+            row(
+                "\u{e740}",
+                &format!("Taskbar height     {} px", d.pixels()),
+                Preference(5),
+            ),
+            line(),
+            row(
+                "\u{e790}",
+                &format!("Opacity     {}", ["54%", "35%", "80%"][d.opacity]),
+                Preference(0),
+            ),
+            row(
+                "\u{e8a9}",
+                &format!("Icons     {}", ["Medium", "Small", "Large"][d.size]),
+                Preference(1),
+            ),
+            row(
+                "\u{e8ec}",
+                if d.labels {
+                    "Labels     On"
+                } else {
+                    "Labels     Off"
+                },
+                Preference(2),
+            ),
+            row(
+                "\u{e7f4}",
+                if d.primary_only {
+                    "Primary monitor only"
+                } else {
+                    "All monitors"
+                },
+                Preference(3),
+            ),
+            line(),
+            row("\u{e73e}", "Done", HidePopup),
+        ]
+    }));
+}
+pub fn change(option: usize, pin: Option<(String, bool)>) {
+    let h = state(|s| {
+        let d = &mut s.bar;
+        if let Some((exe, on)) = pin {
+            d.overrides.retain(|p| !p[1..].eq_ignore_ascii_case(&exe));
+            if !on || !d.pins.iter().any(|p| p.exe == exe) {
+                d.overrides
+                    .push(format!("{}{exe}", if on { '+' } else { '-' }));
+            }
+            d.reload();
+        } else {
+            match option {
+                0 => d.opacity = (d.opacity + 1) % 3,
+                1 => d.size = (d.size + 1) % 3,
+                2 => d.labels = !d.labels,
+                3 => d.primary_only = !d.primary_only,
+                4 => d.floating = !d.floating,
+                _ => d.height = (d.height + 1) % 4,
+            }
+        }
+        d.save(s.win[DOCK]);
+        for h in s.win {
+            redraw(h);
+        }
+        s.win[DOCK]
+    });
+    tick();
+    unsafe {
+        PostMessageW(h, WM_APP, 0, 0);
+    }
+    if option < 6 {
+        let origin = state(|s| s.win[MENU]);
+        let mut old = RECT::default();
+        unsafe {
+            GetWindowRect(origin, &mut old);
+        }
+        settings();
+        unsafe {
+            SetWindowPos(
+                origin,
+                null_mut(),
+                old.left,
+                old.top,
+                0,
+                0,
+                SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+pub fn end(w: Window, path: String) {
+    unsafe {
+        if !w.valid()
+            || w.pid == std::process::id()
+            || path
+                .to_lowercase()
+                .starts_with(&known(&FOLDERID_Windows).to_lowercase())
+        {
+            return;
+        }
+        let h = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+            0,
+            w.pid,
+        );
+        if h.is_null() {
+            MessageBoxW(
+                null_mut(),
+                wide("Access denied.").as_ptr(),
+                wide("WinRust").as_ptr(),
+                MB_OK,
+            );
+            return;
+        }
+        let mut critical = 1;
+        if IsProcessCritical(h, &mut critical) != 0
+            && critical == 0
+            && image_path(w.pid) == path
+            && MessageBoxW(
+                null_mut(),
+                wide(&format!(
+                    "End {} (PID {})? Unsaved changes will be lost.",
+                    name(&path),
+                    w.pid
+                ))
+                .as_ptr(),
+                wide("WinRust").as_ptr(),
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+            ) == IDYES
+            && w.valid()
+        {
+            TerminateProcess(h, 1);
+        }
+        CloseHandle(h);
+    }
+}
+
+pub fn desktop() {
+    let (restore, windows) = state(|s| {
+        let d = &mut s.bar;
+        if !d.minimized.is_empty() {
+            return (true, std::mem::take(&mut d.minimized));
+        }
+        d.minimized = d
+            .groups
+            .iter()
+            .flat_map(|g| g.windows.iter())
+            .filter(|w| unsafe { IsIconic(w.h) == 0 })
+            .cloned()
+            .collect();
+        (false, d.minimized.clone())
+    });
+    for win in windows.into_iter().rev().filter(Window::valid) {
+        unsafe {
+            ShowWindowAsync(win.h, if restore { SW_RESTORE } else { SW_MINIMIZE });
+        }
+    }
+}
+pub fn switcher() {
+    let items = state(|s| {
+        s.bar
+            .groups
+            .iter()
+            .flat_map(|g| {
+                g.windows
+                    .iter()
+                    .map(|w| row(&g.pin.icon, &w.title, Action::Focus(w.clone())))
+            })
+            .collect::<Vec<_>>()
+    });
+    if !items.is_empty() {
+        show(items)
+    }
+}

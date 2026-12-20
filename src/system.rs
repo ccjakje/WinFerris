@@ -230,6 +230,7 @@ pub fn icon_handle(path: &str, small: bool) -> HICON {
         info.hIcon
     }
 }
+#[derive(Clone, PartialEq)]
 pub struct Pin {
     pub name: String,
     pub target: String,
@@ -279,7 +280,7 @@ pub fn is_explorer(target: &str) -> bool {
                 || s.eq_ignore_ascii_case("Windows Explorer.lnk")
         })
 }
-fn task_order() -> Vec<u8> {
+pub fn task_order() -> Vec<u8> {
     unsafe {
         use windows_sys::Win32::System::Registry::*;
         let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband");
@@ -340,6 +341,7 @@ pub fn taskbar() -> Vec<Pin> {
     items
 }
 pub struct StartLayout {
+    pub icons: std::collections::HashMap<String, String>,
     pub pins: Vec<Pin>,
     pub apps: Vec<(String, String)>,
 }
@@ -366,9 +368,20 @@ pub fn start_pins() -> Option<StartLayout> {
 
 fn parse_layout(text: &str, mut apps: Vec<(String, String)>) -> StartLayout {
     let mut pins = Vec::new();
+    let mut icons = std::collections::HashMap::new();
     for line in text.lines() {
         let fields: Vec<_> = line.split('\t').collect();
         match fields.as_slice() {
+            ["icon", id, asset, exe]
+                if id.starts_with(r"shell:AppsFolder\")
+                    && asset.ends_with(".png")
+                    && Path::new(asset).is_file() =>
+            {
+                icons.insert(id.to_lowercase(), format!("asset:{asset}"));
+                if exe.to_lowercase().ends_with(".exe") {
+                    icons.insert(exe.to_lowercase(), format!("asset:{asset}"));
+                }
+            }
             ["app", name, path] if path.starts_with(r"shell:AppsFolder\") => {
                 apps.push((name.to_string(), path.to_string()));
             }
@@ -386,8 +399,91 @@ fn parse_layout(text: &str, mut apps: Vec<(String, String)>) -> StartLayout {
     apps.sort_by_cached_key(|a| a.0.to_lowercase());
     apps.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
     apps.insert(0, ("WinRust Task Manager".into(), manager::executable()));
-    StartLayout { pins, apps }
+    StartLayout { pins, apps, icons }
 }
+thread_local! {static CONTEXT:RefCell<Option<windows::Win32::UI::Shell::IContextMenu>>=const{RefCell::new(None)};}
+pub fn menu_event(msg: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
+    use windows::{
+        Win32::{
+            Foundation as win,
+            UI::Shell::{IContextMenu2, IContextMenu3},
+        },
+        core::Interface,
+    };
+    let menu = CONTEXT.with(|c| c.borrow().clone())?;
+    unsafe {
+        if let Ok(v) = menu.cast::<IContextMenu3>() {
+            let mut r = win::LRESULT(0);
+            v.HandleMenuMsg2(msg, win::WPARAM(w), win::LPARAM(l), Some(&mut r))
+                .ok()?;
+            Some(r.0)
+        } else {
+            menu.cast::<IContextMenu2>()
+                .ok()?
+                .HandleMenuMsg(msg, win::WPARAM(w), win::LPARAM(l))
+                .ok()?;
+            Some(0)
+        }
+    }
+}
+pub fn native_menu(owner: HWND, path: &str, background: bool) {
+    use windows::Win32::{
+        Foundation::HWND as H,
+        UI::{Shell as shell, WindowsAndMessaging::HMENU as HM},
+    };
+    unsafe {
+        let mut id = null_mut();
+        if SHParseDisplayName(wide(path).as_ptr(), null_mut(), &mut id, 0, null_mut()) < 0 {
+            return;
+        }
+        let mut last = null_mut();
+        let menu: windows::core::Result<shell::IContextMenu> = shell::SHBindToParent::<
+            shell::IShellFolder,
+        >(id.cast(), Some(&mut last))
+        .and_then(|folder| {
+            if background {
+                let target: shell::IShellFolder = folder.BindToObject(last, None)?;
+                target.CreateViewObject(H(owner))
+            } else {
+                folder.GetUIObjectOf(H(owner), &[last], None)
+            }
+        });
+        if let Ok(menu) = menu {
+            let popup = CreatePopupMenu();
+            if !popup.is_null() {
+                if menu.QueryContextMenu(HM(popup), 0, 1, 0x7fff, 0).is_ok() {
+                    let mut p = POINT::default();
+                    GetCursorPos(&mut p);
+                    SetForegroundWindow(owner);
+                    CONTEXT.with(|c| c.replace(Some(menu.clone())));
+                    let cmd = TrackPopupMenu(
+                        popup,
+                        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                        p.x,
+                        p.y,
+                        0,
+                        owner,
+                        null(),
+                    );
+                    CONTEXT.with(|c| c.replace(None));
+                    if cmd > 0 {
+                        let info = shell::CMINVOKECOMMANDINFO {
+                            cbSize: size_of::<shell::CMINVOKECOMMANDINFO>() as u32,
+                            hwnd: H(owner),
+                            lpVerb: windows::core::PCSTR((cmd - 1) as usize as *const u8),
+                            nShow: SW_SHOWNORMAL,
+                            ..Default::default()
+                        };
+                        let _ = menu.InvokeCommand(&info);
+                    }
+                }
+                DestroyMenu(popup);
+            }
+        }
+        CoTaskMemFree(id.cast());
+    }
+}
+
 #[cfg(test)]
 mod pin_tests {
     use super::*;

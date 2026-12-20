@@ -51,6 +51,25 @@ fn performance(c: &mut Canvas, m: &super::Manager, left: i32) {
     let names = ["CPU", "Memory", "Disk", "Network", "GPU"];
     let colors = [0x37bbda, 0x939af2, 0x69d1b3, 0xf497cd, 0xb79be6];
     let id = m.resource;
+    let peak = m
+        .history
+        .iter()
+        .filter_map(|row| row[5])
+        .fold(0.01, f64::max);
+    let scale = 2f64.powf(peak.log2().ceil());
+    let series = |i: usize| {
+        m.history
+            .iter()
+            .map(|row| {
+                if i == 3 {
+                    row[5].map(|v| 100. * v / scale)
+                } else {
+                    row[i]
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+
     let mem = format!(
         "{:.1}/{:.1} GB ({}%)",
         m.ram_bytes.0 as f64 / 1073741824.,
@@ -90,7 +109,7 @@ fn performance(c: &mut Canvas, m: &super::Manager, left: i32) {
         c.hit(r, Resource(i));
         let mini = R(left + 15, y + 10, 60, 39);
         c.fill(mini, 0x252527, 0);
-        let data = m.history.iter().map(|t| t[i]).collect::<Vec<_>>();
+        let data = series(i);
         c.chart(mini, &data, colors[i]);
         let title = if i == 2 { disk.as_str() } else { *name };
         c.text(R(left + 85, y + 4, sw - 88, 21), title, 15, WHITE, false);
@@ -120,14 +139,23 @@ fn performance(c: &mut Canvas, m: &super::Manager, left: i32) {
             "% Utilization",
             "Memory usage",
             "Active time",
-            "Network utilization",
+            "Throughput",
             "Utilization",
         ][id],
         12,
         WHITE,
         false,
     );
-    c.right(R(x + w - 70, 136, 70, 20), "100%", 12, WHITE);
+    let top = if id == 3 {
+        if scale < 1. {
+            format!("{:.1} Kbps", scale * 1000.)
+        } else {
+            format!("{scale:.0} Mbps")
+        }
+    } else {
+        "100%".into()
+    };
+    c.right(R(x + w - 125, 136, 125, 20), &top, 12, WHITE);
     let h = (c.h - 365).max(85);
     let y = 157;
     let grid = (w / 64).max(3);
@@ -137,11 +165,7 @@ fn performance(c: &mut Canvas, m: &super::Manager, left: i32) {
     for j in 0..=grid {
         c.fill(R(x + j * w / grid, y, 1, h), RULE, 0)
     }
-    c.chart(
-        R(x, y, w, h),
-        &m.history.iter().map(|s| s[id]).collect::<Vec<_>>(),
-        colors[id],
-    );
+    c.chart(R(x, y, w, h), &series(id), colors[id]);
     let bottom = y + h;
     c.text(R(x, bottom, 130, 20), "60 seconds", 12, DIM, false);
     c.right(R(x + w - 30, bottom, 30, 20), "0", 12, DIM);
@@ -215,6 +239,8 @@ fn performance(c: &mut Canvas, m: &super::Manager, left: i32) {
         2 => {
             stat(0, 0, 184, "Active time", &values[id]);
             stat(185, 0, 200, "Read + write", &rate(m.frame.disk_mb, "MB/s"));
+            stat(0, 50, 180, "Read speed", &rate(m.frame.read_mb, "MB/s"));
+            stat(185, 50, 200, "Write speed", &rate(m.frame.write_mb, "MB/s"));
         }
         3 => {
             stat(0, 0, 195, "Send + receive", &values[id]);

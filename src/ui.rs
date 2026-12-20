@@ -3,17 +3,84 @@ use Action::*;
 pub fn render(c: &mut Canvas, k: usize, s: &State) {
     let (w, h) = (c.w, c.h);
     match k {
+        SURFACE => {
+            let (pitch, rows, capacity) = desktop_grid(s, w, h);
+            let n = if s.large_desktop { 48 } else { 32 };
+            for (i, (title, path, _)) in s
+                .desktop
+                .iter()
+                .skip(s.desk_offset)
+                .take(capacity)
+                .enumerate()
+            {
+                let x = 8 + i as i32 / rows * 96;
+                let y = 8 + i as i32 % rows * pitch;
+                let r = R(x, y, 92, pitch - 4);
+                if s.desk_selection == *path {
+                    c.fill(r, 0x354151, 6);
+                }
+                c.hit(r, Open(path.clone()));
+                c.icon(x + 46 - n / 2, y + 5, n, path);
+                c.text(
+                    R(x + 3, y + n + 9, 86, 20),
+                    title.strip_suffix(".lnk").unwrap_or(title),
+                    12,
+                    WHITE,
+                    true,
+                );
+            }
+        }
+        MENU if s.desk_menu => {
+            for (y, g, t, a) in [
+                (
+                    6,
+                    "\u{e8a9}",
+                    if s.large_desktop {
+                        "View · Small icons"
+                    } else {
+                        "View · Large icons"
+                    },
+                    DeskView,
+                ),
+                (
+                    39,
+                    "\u{e8cb}",
+                    if s.reverse_desktop {
+                        "Sort by name · A–Z"
+                    } else {
+                        "Sort by name · Z–A"
+                    },
+                    DeskSort,
+                ),
+                (72, "\u{e72c}", "Refresh", DeskRefresh),
+                (
+                    114,
+                    "\u{e7f4}",
+                    "Display settings",
+                    Run("ms-settings:display".into()),
+                ),
+                (147, "\u{e790}", "Personalize WinRust", Settings),
+                (189, "\u{e8de}", "Show more options", More),
+            ] {
+                c.hit(R(5, y, w - 10, 32), a);
+                c.glyph(R(10, y, 32, 32), g);
+                c.label(R(48, y, w - 58, 32), t);
+            }
+            for y in [109, 184] {
+                c.fill(R(10, y, w - 20, 1), LINE, 0);
+            }
+        }
         FILES => files(c, s),
         MANAGER => manager::render(c, &s.manager),
         DOCK => {
             for j in 0..3 {
-                let x = 10 + j * 46;
-                let r = R(x, 9, 42, 42);
+                let x = s.bar.origin(w) + 10 + j * 46;
+                let r = R(x, 2, 42, h - 5);
                 c.hit(r, if j == 2 { Tasks } else { Show(START) });
                 if j == 0 {
-                    for dx in [0, 13] {
-                        for dy in [0, 13] {
-                            c.fill(R(x + 9 + dx, 18 + dy, 11, 11), BLUE, 1)
+                    for dx in [0, 11] {
+                        for dy in [0, 11] {
+                            c.fill(R(x + 11 + dx, h / 2 - 10 + dy, 9, 9), BLUE, 1)
                         }
                     }
                 } else {
@@ -26,26 +93,17 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
                     )
                 }
             }
-            for (j, pin) in s
-                .dock
-                .iter()
-                .skip(s.dock_offset)
-                .take(dock_slots())
-                .enumerate()
-            {
-                let x = 148 + j as i32 * 46;
-                let r = R(x, 9, 42, 42);
-                if is_explorer(&pin.target) && unsafe { IsWindowVisible(s.win[FILES]) != 0 } {
-                    c.fill(r, 0x354151, 9);
-                    c.fill(R(x + 12, 54, 18, 3), accent(), 2);
+            dock::render(c, s);
+            if !s.bar.floating {
+                let (t, d) = clock();
+                c.hit(R(w - 200, 2, 186, h - 4), Show(CONTROL));
+                for (i, g) in ["\u{e70e}", "\u{e701}", "\u{e767}"].iter().enumerate() {
+                    c.glyph(R(w - 200 + i as i32 * 31, 0, 31, h), g);
                 }
-                c.hit(r, pin.action());
-                let d = if r.contains(c.mouse.0, c.mouse.1) {
-                    (c.progress * 2.).round() as i32
-                } else {
-                    0
-                };
-                c.icon(x + 8 - d, 17 - 2 * d, 26 + 2 * d, &pin.icon);
+                c.right(R(w - 103, h / 2 - 17, 81, 17), &t, 12, WHITE);
+                c.right(R(w - 103, h / 2, 81, 17), &d, 12, WHITE);
+                c.hit(R(w - 12, 0, 12, h), Desktop);
+                c.fill(R(w - 11, 7, 1, h - 14), LINE, 0);
             }
         }
         TRAY => {
@@ -54,8 +112,8 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
             for (i, g) in ["\u{e70e}", "\u{e701}", "\u{e767}"].iter().enumerate() {
                 c.glyph(R(15 + i as i32 * 34, 0, 34, h), g)
             }
-            c.text(R(119, 8, 90, 22), &t, 15, WHITE, true);
-            c.text(R(119, 30, 90, 21), &d, 13, WHITE, true);
+            c.text(R(119, h / 2 - 17, 90, 17), &t, 13, WHITE, true);
+            c.text(R(119, h / 2, 90, 17), &d, 12, WHITE, true);
         }
         START => {
             c.fill(R(26, 22, w - 52, 42), 0x212b39, 21);
@@ -63,11 +121,24 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
             c.label(
                 R(76, 22, w - 110, 42),
                 if s.search.is_empty() {
-                    "Search apps"
+                    if s.run_mode {
+                        "Run a program or enter a path"
+                    } else {
+                        "Search apps"
+                    }
                 } else {
                     &s.search
                 },
             );
+            if s.run_mode {
+                c.text(R(40, 85, w - 80, 36), "Run new task", 17, WHITE, false);
+                c.label(
+                    R(40, 125, w - 80, 34),
+                    "Enter a program, document or folder and press Enter.",
+                );
+                c.label(R(40, 165, w - 80, 34), "Press Esc to cancel.");
+                return;
+            }
             let all = s.all || !s.search.is_empty();
             c.text(
                 R(38, 80, 150, 36),
@@ -246,18 +317,29 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
                 c.glyph(r, g)
             }
         }
+        MENU if !s.bar.menu.is_empty() => dock::menu(c, &s.bar.menu, s.menu_offset),
         MENU if s.selected.is_empty() => {
             for (y, g, t, a) in [
                 (7, "\u{e8b7}", "File Explorer", Files),
                 (43, "\u{e9d9}", "Task Manager", Manager),
                 (79, "\u{e72c}", "Refresh Windows pins", ReloadPins),
-                (123, "\u{e8bb}", "Exit WinRust", Quit),
+                (115, "\u{e790}", "Appearance", Settings),
+                (
+                    159,
+                    "\u{e8bb}",
+                    if s.standalone {
+                        "Return to Explorer"
+                    } else {
+                        "Exit WinRust"
+                    },
+                    Quit,
+                ),
             ] {
                 c.hit(R(6, y, w - 12, 35), a);
                 c.text(R(10, y, 34, 35), g, 15, DIM, true);
                 c.text(R(51, y, w - 60, 35), t, 13, WHITE, false);
             }
-            c.fill(R(12, 118, w - 24, 1), LINE, 0);
+            c.fill(R(12, 154, w - 24, 1), LINE, 0);
         }
         MENU => {
             let path = Path::new(&s.selected);
@@ -267,7 +349,7 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
                 .unwrap_or(&s.selected);
             c.icon(17, 12, 24, &s.selected);
             c.text(R(53, 5, w - 70, 39), name, 14, WHITE, false);
-            for y in [47, 123, 199] {
+            for y in [47, 123, 199, 241] {
                 c.fill(R(13, y, w - 26, 1), LINE, 0);
             }
             for (y, g, t, hint, a) in [
@@ -279,7 +361,7 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
                 (
                     86,
                     "\u{e8a7}",
-                    if path.is_dir() {
+                    if path.is_dir() && !s.standalone {
                         "Open in Windows Explorer"
                     } else {
                         "Open file location"
@@ -290,6 +372,7 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
                 (128, "\u{e8c8}", "Copy as path", "Ctrl+C", Copy),
                 (162, "\u{e756}", "Open in Terminal", "", Terminal),
                 (204, "\u{e946}", "Properties", "Alt+Enter", Props),
+                (246, "\u{e8de}", "Show more options", "", More),
             ] {
                 c.hit(R(6, y, w - 12, 34), a);
                 c.text(R(11, y, 34, 34), g, 15, DIM, true);
@@ -427,6 +510,9 @@ fn files(c: &mut Canvas, s: &State) {
         {
             let x = 174 + j as i32 % cols * 268;
             let y = 110 + shift + j as i32 / cols * 61;
+            if path == &s.selected {
+                c.fill(R(x, y, 254, 55), 0x353537, 5);
+            }
             c.hit(R(x, y, 254, 55), Open(path.clone()));
             c.icon(x + 6, y + 5, 40, path);
             c.text(R(x + 58, y + 1, 189, 19), title, 12, WHITE, false);
@@ -481,4 +567,11 @@ pub fn used(free: u64, total: u64) -> f64 {
     } else {
         total.saturating_sub(free) as f64 / total as f64
     }
+}
+
+pub fn desktop_grid(s: &State, w: i32, h: i32) -> (i32, i32, usize) {
+    let pitch = if s.large_desktop { 86 } else { 70 };
+    let rows = ((h - 16 - s.bar.reserved()) / pitch).max(1);
+    let columns = ((w - 16) / 96).max(1);
+    (pitch, rows, (columns * rows) as usize)
 }

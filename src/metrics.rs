@@ -15,6 +15,8 @@ pub struct Frame {
     pub disk: Option<f64>,
     pub network: Option<f64>,
     pub disk_mb: Option<f64>,
+    pub read_mb: Option<f64>,
+    pub write_mb: Option<f64>,
     pub mbps: Option<f64>,
     pub engines: HashMap<u32, (f64, String)>,
     pub traffic: Option<HashMap<u32, (f64, f64)>>,
@@ -105,7 +107,7 @@ impl Frame {
 pub struct Sampler {
     adapters: Vec<String>,
     q: PDH_HQUERY,
-    handles: [PDH_HCOUNTER; 8],
+    handles: [PDH_HCOUNTER; 10],
     trace: Option<Trace>,
     last: Instant,
 }
@@ -123,6 +125,8 @@ impl Sampler {
                 r"\Processor Information(_Total)\% Processor Performance",
                 r"\Network Interface(*)\Bytes Sent/sec",
                 r"\Network Interface(*)\Bytes Received/sec",
+                r"\PhysicalDisk(*)\Disk Read Bytes/sec",
+                r"\PhysicalDisk(*)\Disk Write Bytes/sec",
             ]
             .map(|p| counter(q, p));
             if !q.is_null() {
@@ -148,7 +152,18 @@ impl Sampler {
             if self.q.is_null() || PdhCollectQueryData(self.q) != 0 {
                 return f;
             }
-            let [gpu, idle, rate, net, band, speed, sent, received] = self.handles;
+            let [
+                gpu,
+                idle,
+                rate,
+                net,
+                band,
+                speed,
+                sent,
+                received,
+                read,
+                write,
+            ] = self.handles;
             let mut value = PDH_FMT_COUNTERVALUE::default();
             if !speed.is_null()
                 && PdhGetFormattedCounterValue(
@@ -181,11 +196,15 @@ impl Sampler {
                     .map(|(_, x)| (100. - x).clamp(0., 100.))
                     .reduce(f64::max);
             }
-            f.disk_mb = values(rate).and_then(|v| {
-                v.into_iter()
+            let throughput = |counter| {
+                values(counter)?
+                    .into_iter()
                     .find(|(k, _)| k == "_Total")
                     .map(|(_, x)| x / 1e6)
-            });
+            };
+            f.disk_mb = throughput(rate);
+            f.read_mb = throughput(read);
+            f.write_mb = throughput(write);
             if let Some(v) = values(net) {
                 f.adapter = v
                     .iter()
@@ -277,7 +296,9 @@ impl Trace {
             p.Wnode.ClientContext = 1;
             p.Wnode.Guid = new_guid()?;
             p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
-            p.EnableFlags = EVENT_TRACE_FLAG_DISK_IO | EVENT_TRACE_FLAG_NETWORK_TCPIP;
+            p.EnableFlags = EVENT_TRACE_FLAG_DISK_IO
+                | EVENT_TRACE_FLAG_DISK_IO_INIT
+                | EVENT_TRACE_FLAG_NETWORK_TCPIP;
             p.FlushTimer = 1;
             p.LoggerNameOffset = size_of::<EVENT_TRACE_PROPERTIES>() as u32;
             let mut name = wide(&format!("WinRust-Metrics-{}", std::process::id()));
@@ -544,13 +565,15 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(1200));
         let f = s.sample();
         println!(
-            "GPU {:?} disk {:?} throughput {:?} network {:?} Mbps {:?} per-PID ETW {}",
+            "GPU {:?} disk {:?} throughput {:?} network {:?} Mbps {:?} per-PID ETW {} Read {:?} Write {:?}",
             f.gpu,
             f.disk,
             f.disk_mb,
             f.network,
             f.mbps,
-            f.traffic.is_some()
+            f.traffic.is_some(),
+            f.read_mb,
+            f.write_mb
         );
     }
 

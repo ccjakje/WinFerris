@@ -18,7 +18,7 @@ pub struct Manager {
     times: Option<(u64, u64)>,
     cpu: Option<f64>,
     ram: u32,
-    history: VecDeque<[Option<f64>; 5]>,
+    history: VecDeque<[Option<f64>; 6]>,
     sampler: Option<metrics::Sampler>,
     frame: metrics::Frame,
     pub remote: Option<metrics::Channel>,
@@ -149,6 +149,7 @@ impl Manager {
                     self.frame.disk,
                     self.frame.network,
                     self.frame.gpu,
+                    self.frame.mbps,
                 ]);
                 if self.history.len() > 60 {
                     self.history.pop_front();
@@ -510,7 +511,14 @@ fn session_name(id: u32) -> String {
 const RULE: u32 = 0x303134;
 const MUTED: u32 = 0x92969d;
 fn percent(v: Option<f64>) -> String {
-    v.map(|n| format!("{n:.0}%")).unwrap_or("—".into())
+    v.map(|n| {
+        if n > 0. && n < 0.5 {
+            "<1%".into()
+        } else {
+            format!("{n:.0}%")
+        }
+    })
+    .unwrap_or("—".into())
 }
 fn rate(v: Option<f64>, unit: &str) -> String {
     v.map(|n| {
@@ -633,10 +641,38 @@ pub fn render(c: &mut Canvas, m: &Manager) {
         .iter()
         .find(|r| Some((r.pid, r.start)) == m.selected && r.group != 2 && can_close)
         .and_then(|r| r.eco);
-    if m.page == 0 && m.frame.traffic.is_none() && w - side > 760 {
+    if m.page == 0 && w - side > 710 {
         let r = R(side + 118, 50, 207, 32);
-        c.hit(r, Section(7));
-        c.text(r, "Disk & network details  ›", 12, DIM, true);
+        let (label, button) = if m.remote.as_ref().is_some_and(|r| r.failed()) {
+            ("Monitoring failed · Reset", true)
+        } else if m.frame.traffic.is_some() {
+            (
+                if m.remote.is_some() {
+                    "Disk & network live · Stop"
+                } else {
+                    "Disk & network live"
+                },
+                m.remote.is_some(),
+            )
+        } else if m.remote.is_some() {
+            ("Starting monitor…", false)
+        } else {
+            ("Enable disk & network", true)
+        };
+        if button {
+            c.hit(r, DetailsIO);
+        }
+        c.text(
+            r,
+            label,
+            12,
+            if m.frame.traffic.is_some() {
+                0x80e080
+            } else {
+                BLUE
+            },
+            true,
+        );
     }
     for (x, n, g, t, action) in [
         (w - 396, 115, "\u{e710}", "Run new task", Some(RunTask)),

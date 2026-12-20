@@ -37,3 +37,29 @@ foreach ($id in $labels.Keys) {
         [Console]::WriteLine("app" + [char]9 + $labels[$id] + [char]9 + "shell:AppsFolder\$id")
     }
 }
+
+# Prefer transparent package artwork to the Start tile rendered by the shell.
+try {
+    Import-Module "$PSHOME\Modules\Appx\Appx.psd1"
+    foreach ($pkg in Get-AppxPackage -PackageTypeFilter Main) {
+        try {
+            if (!$pkg.InstallLocation) { continue }
+            $manifest = Get-AppxPackageManifest -Package $pkg.PackageFullName
+            foreach ($app in $manifest.Package.Applications.Application) {
+                $id = $pkg.PackageFamilyName + '!' + $app.Id
+                if (!$labels.ContainsKey($id)) { continue }
+                $logo = $app.VisualElements.Square44x44Logo
+                if (!$logo) { continue }
+                $base = [IO.Path]::Combine($pkg.InstallLocation, $logo)
+                $dir = [IO.Path]::GetDirectoryName($base)
+                $stem = [IO.Path]::GetFileNameWithoutExtension($base)
+                $match = [IO.Directory]::EnumerateFiles($dir, "$stem.*unplated*.png") |
+                    Sort-Object { if ($_ -match 'targetsize-(\d+)') { [Math]::Abs([int]$Matches[1] - 48) } else { 999 } } |
+                    Select-Object -First 1
+                if ($match) {
+                    [Console]::WriteLine("icon" + [char]9 + "shell:AppsFolder\$id" + [char]9 + $match + [char]9 + [IO.Path]::Combine($pkg.InstallLocation, [string]$app.Executable))
+                }
+            }
+        } catch { continue }
+    }
+} catch { }
