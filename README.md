@@ -2,7 +2,7 @@
 
 A Windows 11 companion shell by [ccjakje](https://github.com/ccjakje), written in Rust with Win32, Direct2D and DirectWrite.
 
-**0.7.0 · experimental** &nbsp; [Build](#build) · [Controls](#controls) · [Windows pins](#windows-pins) · [Task Manager](#task-manager) · [Contributing](CONTRIBUTING.md)
+**0.8.0 · experimental** &nbsp; [Build](#build) · [Controls](#controls) · [Windows pins](#windows-pins) · [Task Manager](#task-manager) · [Contributing](CONTRIBUTING.md)
 
 Run WinRust alongside Explorer by default. An optional per-user installer supports an experimental sign-in shell. Keep a working copy of Setup and try companion mode first.
 
@@ -36,7 +36,7 @@ Run it as a standard user. To exit, right-click empty taskbar space or the clock
 | Window list | The overlapping rectangles open Task View in companion mode or WinRust desktops and windows in standalone mode. Bypass the list by clicking a single running app. The far right edge toggles the desktop. |
 | Start | Type to search, press Enter to launch the first match or choose **All apps**. Recent paths stay in memory. |
 | Files | Click once to select a drive, folder or file. Double-click or press Enter to open. Sidebar links open immediately. Type to filter. Backspace goes back with an empty filter. F5 reloads. |
-| Context menu | Right-click an item or folder background. Choose a location, terminal or properties. Ctrl+C copies the path. **Show more options** requests the Windows Shell context menu. |
+| Context menu | Right-click a file, folder or folder background for the native Windows Shell menu. Shift requests extended verbs. Choose **WinRust options** for local actions. F2 renames the selected item. Registered classic handlers such as Git are discovered at each click. Explorer-only modern commands can be absent. |
 | Clock | Click the time for notifications. Click network or sound for quick settings, volume and media keys. Connectivity and display links open Windows Settings. |
 | Windows | Drag any edge or corner to resize Files or Task Manager. Green minimizes, yellow expands or restores, red hides. Reopen Files from the dock menu. |
 
@@ -89,8 +89,8 @@ The experimental `--shell` entry point is for an isolated test session where Exp
 
 ## Standalone desktops, startup and notifications
 
-- **Win+Tab** opens the desktop menu. **Win+Ctrl+D** creates a desktop, **Win+Ctrl+Left/Right** switches and **Win+Ctrl+F4** merges the current desktop into a neighbor. Right-click a running group to move it. Up to 16 desktops last for this session. Inactive windows are minimized and filtered from the bar. Restoring one externally brings it to the active desktop. Other apps can still see these windows. Windows can reserve shortcuts, so the taskbar menu is also available.
-- **Startup** runs once per logon ID when the installer policy matches the supervised shell and the token is unelevated. It reads enabled local EXE commands in user and machine Run/Run32 plus EXE and LNK files in both Startup folders. It checks StartupApproved and deduplicates matching paths and arguments. Companion and smoke modes skip startup. Packaged startup tasks, scripts and RunOnce processing are outside this subset.
+- **Win+Tab** opens the desktop menu. **Win+Ctrl+D** creates a desktop, **Win+Ctrl+Left/Right** switches and **Win+Ctrl+F4** merges the current desktop into a neighbor. Right-click a running group to move it. Up to 16 desktops last for this session. WinRust hides inactive windows, tags them for recovery and restores them on exit. Right-click a group to keep it on all desktops. The supervisor also attempts recovery if the UI crashes. Elevated windows may stay visible. This does not isolate processes or create native Windows virtual desktop IDs. Windows can reserve shortcuts, so the taskbar menu is also available.
+- **Startup** runs once per logon ID when the installer policy matches the supervised shell and the token is unelevated. It reads enabled local EXE commands in user and machine Run/Run32 plus EXE, LNK, URL, CMD, BAT, COM and APPREF-MS entries in both Startup folders. Bare EXE names are resolved through App Paths or the system directory. Safe mode skips these launches. It checks StartupApproved and deduplicates matching paths and arguments. Companion and smoke modes skip startup. Packaged startup tasks, arbitrary script commands in Run and RunOnce processing are outside this subset.
 - **Win+N** or the clock opens notification history. Tray balloons support click, dismiss and timeout callbacks. The last 50 messages stay in process memory until cleared or the shell exits. Clearing the list only affects WinRust. Companion mode opens Windows notification center.
 - The Task Manager heat map highlights higher loads on fixed scales. Full intensity corresponds to 100% CPU/GPU, 4 GiB memory, 50 MB/s disk or 100 Mbps network. Missing readings stay uncolored.
 
@@ -98,7 +98,13 @@ The experimental `--shell` entry point is for an isolated test session where Exp
 
 The standard setup handles tray balloons. For modern toasts, build with `.\installer\build.ps1 -Identity` using the Windows SDK. The matching Setup and unsigned external-location MSIX are in `target\identity`. Follow [Microsoft’s identity package steps](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/grant-identity-to-nonpackaged-apps) to sign with a trusted matching publisher and register the package against the installed directory. Setup does not install certificates or register this package.
 
-In the identity build, choose **Allow Windows notifications** in standalone notification history. The [notification listener](https://learn.microsoft.com/en-us/windows/uwp/design/shell/tiles-and-notifications/notification-listener) needs user consent. When authorized it checks for new toast text every three seconds, skipping the initial backlog. Short-lived toasts can be missed. Windows toast actions are not relayed. This path still needs testing with a signed package and an actual logon.
+In the identity build, choose **Allow Windows notifications** in standalone notification history. The [notification listener](https://learn.microsoft.com/en-us/windows/uwp/design/shell/tiles-and-notifications/notification-listener) needs user consent. When authorized, it subscribes to notification changes and checks every three seconds as a fallback. It skips the initial backlog. Clicking tries to activate the source application. Short-lived toasts can be missed and custom toast buttons are not relayed.
+
+For an isolated Windows 11 development account only, `.\installer\build.ps1 -TestIdentity` creates `target\identity-test\WinRust-Setup.exe`. **Register optional notification package (test)** installs the test build and requests registration using [Windows unsigned testing support](https://learn.microsoft.com/en-us/windows/msix/package/unsigned-package). Registration can require administrator rights or be blocked by policy. It is separate from shell selection and notification consent. This package is for local development only. Registration, consent and real sign-in remain unverified.
+
+### Integration checks
+
+Run `cargo test --locked --test shell -- --ignored --nocapture` on an interactive Windows host. It starts the shell on a separate, never activated desktop without changing the sign-in policy. It tests tray callbacks, notifications, resizing, desktop switching and opening a native folder menu. It does not simulate a full account logon. For a real recovery test, use a disposable account, check startup and tray apps at sign-in, choose **Restore Windows Explorer at next sign-in**, and verify the native desktop and taskbar after signing back in.
 
 ## Preview limits
 

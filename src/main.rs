@@ -22,6 +22,7 @@ mod keys;
 mod manager;
 mod metrics;
 mod notifications;
+mod resize;
 mod spaces;
 const MANAGER: usize = 6;
 const SURFACE: usize = 7;
@@ -146,6 +147,8 @@ struct State {
     scroll: usize,
     filter: String,
     selected: String,
+    editor: HWND,
+    editing: String,
     all: bool,
     search: String,
     scroll_start: usize,
@@ -601,7 +604,6 @@ fn action(k: usize, a: Action, x: i32) {
                 });
                 system::native_menu(h, &path, bg);
                 state(|s| {
-                    s.load(s.dir.clone());
                     if s.standalone || s.tray_preview {
                         s.load_desktop();
                         redraw(s.win[SURFACE]);
@@ -764,7 +766,13 @@ fn input(k: usize, msg: &MSG) {
                     s.desk_selection = s.selected.clone();
                 });
                 redraw(h);
-                popup(MENU);
+                let path = state(|s| s.desk_selection.clone());
+                if path.is_empty() || !system::native_menu(state(|s| s.win[FILES]), &path, false) {
+                    popup(MENU);
+                } else {
+                    state(|s| s.load_desktop());
+                    redraw(h);
+                }
             }
             WM_LBUTTONDBLCLK if k == DOCK && !matches!(hit(), Some(Action::Notify(_))) => {}
             WM_LBUTTONDBLCLK if (k == FILES || k == MANAGER) && y < 30 && hit().is_none() => {
@@ -840,7 +848,10 @@ fn input(k: usize, msg: &MSG) {
                         s.selected = path
                     });
                     redraw(h);
-                    popup(MENU)
+                    let (p, bg) = state(|s| (s.selected.clone(), s.dir == s.selected && x >= 164));
+                    if !system::native_menu(h, &p, bg) {
+                        popup(MENU);
+                    }
                 }
             }
             WM_MOUSEMOVE => {
@@ -944,6 +955,13 @@ fn input(k: usize, msg: &MSG) {
                 action(k, Action::Props, x)
             }
             WM_KEYDOWN => match msg.wParam as u16 {
+                VK_F2 if k == FILES => begin_rename(h),
+                VK_F10 if k == FILES && GetKeyState(VK_SHIFT.into()) < 0 => {
+                    let p = state(|s| s.selected.clone());
+                    if !p.is_empty() {
+                        system::native_menu(h, &p, false);
+                    }
+                }
                 VK_L if k == FILES && GetKeyState(VK_CONTROL.into()) < 0 => {
                     action(k, Action::RunTask, x)
                 }
@@ -1083,10 +1101,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             return result;
         }
 
-        if matches!(k, FILES | MANAGER) && GetWindowLongW(h, GWL_STYLE) as u32 & WS_THICKFRAME != 0
+        if matches!(k, FILES | MANAGER) && GetWindowLongW(h, GWL_STYLE) as u32 & WS_MAXIMIZEBOX != 0
         {
             match m {
                 WM_NCCALCSIZE => return 0,
+                WM_NCLBUTTONDOWN if resize::begin(h, w as u32, l) => return 0,
+                WM_MOUSEMOVE if resize::drag(h, l) => return 0,
+                WM_LBUTTONUP | WM_CANCELMODE | WM_CAPTURECHANGED => resize::end(h),
+                WM_SETCURSOR if resize::cursor(l as u16 as u32) => return 1,
                 WM_NCHITTEST => {
                     let mut r = RECT::default();
                     GetWindowRect(h, &mut r);
@@ -1150,10 +1172,31 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
         }
         match m {
+            WM_DWMCOMPOSITIONCHANGED | WM_THEMECHANGED if matches!(k, FILES | MANAGER) => {
+                let result = DefWindowProcW(h, m, w, l);
+                let glass = setup_window(h, k);
+                STATE.with(|slot| {
+                    if let Ok(mut s) = slot.try_borrow_mut() {
+                        s.glass[k] = glass;
+                    }
+                });
+                redraw(h);
+                result
+            }
             WM_DWMCOLORIZATIONCOLORCHANGED | WM_THEMECHANGED => {
                 border(h, k);
                 redraw(h);
                 DefWindowProcW(h, m, w, l)
+            }
+            n if n == WM_APP + 12 && k == DOCK => {
+                tray::queue(
+                    0,
+                    "Startup apps".into(),
+                    format!(
+                        "Failed to launch {w} startup entries. Check their paths and permissions."
+                    ),
+                );
+                0
             }
             n if n == WM_APP + 11 && k == DOCK => {
                 tray::display();
@@ -1185,7 +1228,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 });
                 0
             }
-            WM_SHOWWINDOW if k == MANAGER && w == 0 => {
+            WM_SHOWWINDOW if k == MANAGER && w == 0 && !spaces::parked(h) => {
                 STATE.with(|s| {
                     if let Ok(mut s) = s.try_borrow_mut() {
                         s.manager.stop()
@@ -1585,6 +1628,24 @@ fn sync_monitors() {
     }
 }
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--register-test-identity") {
+        unsafe {
+            if CoInitializeEx(null(), COINIT_MULTITHREADED as u32) < 0 {
+                std::process::exit(1);
+            }
+            if MessageBoxW(null_mut(),wide("Register the local WinRust test MSIX for Windows notification access? This development package is unsigned. Notification consent is requested separately.").as_ptr(),wide("WinRust").as_ptr(),MB_YESNO|MB_DEFBUTTON2)!=IDYES{std::process::exit(2);}
+            if let Err(e) = notifications::register() {
+                MessageBoxW(
+                    null_mut(),
+                    wide(&format!("Registration failed. {e}")).as_ptr(),
+                    wide("WinRust").as_ptr(),
+                    MB_ICONERROR,
+                );
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
     if let Some(token) = std::env::args()
         .nth(1)
         .and_then(|a| a.strip_prefix("--io-monitor=").map(str::to_owned))
@@ -1615,10 +1676,15 @@ fn main() {
                 return;
             }
             // Keep a separate recovery process alive even if the UI crashes.
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = std::process::Command::new(exe)
+            if let Ok(exe) = std::env::current_exe()
+                && let Ok(mut child) = std::process::Command::new(exe)
                     .args(["--shell-session", "--logon"])
-                    .status();
+                    .spawn()
+            {
+                let id = child.id();
+                if child.wait().is_ok() {
+                    spaces::recover(id);
+                }
             }
             if GetShellWindow().is_null() {
                 let explorer = Path::new(&known(&FOLDERID_Windows)).join("explorer.exe");
@@ -1701,7 +1767,7 @@ fn main() {
                 wide(name).as_ptr(),
                 WS_POPUP
                     | if k == FILES || k == MANAGER {
-                        WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME | WS_SYSMENU
+                        WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU
                     } else {
                         0
                     },
@@ -1783,9 +1849,9 @@ fn main() {
             );
             return;
         }
-        if standalone {
+        if standalone && !smoke && !std::env::args().any(|a| a == "--no-shortcuts") {
             let h = owner;
-            if !smoke && !std::env::args().any(|a| a == "--no-shortcuts") {
+            {
                 RegisterHotKey(h, 6, MOD_WIN | MOD_NOREPEAT, VK_TAB as u32);
                 for (id, key) in [(7, VK_D), (8, VK_F4), (9, VK_LEFT), (10, VK_RIGHT)] {
                     RegisterHotKey(h, id, MOD_WIN | MOD_CONTROL | MOD_NOREPEAT, key as u32);
@@ -1808,6 +1874,24 @@ fn main() {
         SetTimer(state(|s| s.win[DOCK]), 24, 450, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            let edit = state(|s| s.editor);
+            if !edit.is_null() {
+                if edit == msg.hwnd
+                    && msg.message == WM_KEYDOWN
+                    && matches!(msg.wParam as u16, VK_RETURN | VK_ESCAPE)
+                {
+                    end_rename(msg.wParam as u16 == VK_RETURN);
+                    continue;
+                }
+                if edit != msg.hwnd
+                    && matches!(
+                        msg.message,
+                        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_NCLBUTTONDOWN
+                    )
+                {
+                    end_rename(false);
+                }
+            }
             if let Some(k) = state(|s| {
                 s.win
                     .iter()
@@ -1843,6 +1927,98 @@ fn main() {
         CoUninitialize();
     }
 }
+fn begin_rename(h: HWND) {
+    end_rename(false);
+    let Some((path, r)) = state(|s| {
+        let p = &s.selected;
+        s.hits[FILES].iter().find_map(|(r, a)| match a {
+            Action::Open(path)
+                if path == p && r.0 >= 164 && s.entries.iter().any(|e| &e.1 == path) =>
+            {
+                Some((p.clone(), *r))
+            }
+            _ => None,
+        })
+    }) else {
+        return;
+    };
+    let Some(name) = Path::new(&path).file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    unsafe {
+        let edit = CreateWindowExW(
+            0,
+            wide("EDIT").as_ptr(),
+            wide(name).as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32,
+            r.0 + 34,
+            r.1 + 1,
+            (r.2 - 40).min(440),
+            25,
+            h,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if edit.is_null() {
+            return;
+        }
+        state(|s| {
+            s.editor = edit;
+            s.editing = path;
+        });
+        SendMessageW(
+            edit,
+            WM_SETFONT,
+            GetStockObject(DEFAULT_GUI_FONT) as usize,
+            1,
+        );
+        SetFocus(edit);
+        SendMessageW(edit, windows_sys::Win32::UI::Controls::EM_SETSEL, 0, -1);
+    }
+}
+fn end_rename(commit: bool) {
+    let (edit, old, h) = state(|s| {
+        (
+            std::mem::take(&mut s.editor),
+            std::mem::take(&mut s.editing),
+            s.win[FILES],
+        )
+    });
+    if edit.is_null() {
+        return;
+    }
+    unsafe {
+        let mut buf = [0u16; 512];
+        let len = GetWindowTextW(edit, buf.as_mut_ptr(), 512);
+        DestroyWindow(edit);
+        SetFocus(h);
+        if !commit {
+            return;
+        }
+        let name = String::from_utf16_lossy(&buf[..len as usize]);
+        let dest = Path::new(&old).with_file_name(&name);
+        if name.is_empty()
+            || name.ends_with(['.', ' '])
+            || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+            || MoveFileW(wide(&old).as_ptr(), wide(&dest.to_string_lossy()).as_ptr()) == 0
+        {
+            MessageBoxW(
+                h,
+                wide("Choose a valid, unused name and check folder permissions.").as_ptr(),
+                wide("Rename").as_ptr(),
+                MB_ICONWARNING,
+            );
+        } else {
+            state(|s| {
+                s.load(s.dir.clone());
+                s.selected = dest.display().to_string();
+            });
+            redraw(h);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

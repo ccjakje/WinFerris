@@ -544,6 +544,7 @@ fn shell_notify_icon_round_trip() {
 
 #[derive(Clone)]
 struct Notice {
+    app: Option<String>,
     id: u64,
     serial: u64,
     title: String,
@@ -564,6 +565,12 @@ fn enqueue(id: u64, show: bool) {
     });
 }
 pub fn queue(serial: u64, title: String, body: String) {
+    push(serial, title, body, None)
+}
+pub fn modern(title: String, body: String, app: String) {
+    push(0, title, body, Some(app))
+}
+fn push(serial: u64, title: String, body: String, app: Option<String>) {
     if PANEL.get().is_null() {
         return;
     }
@@ -576,6 +583,7 @@ pub fn queue(serial: u64, title: String, body: String) {
             list.insert(
                 0,
                 Notice {
+                    app,
                     id,
                     serial,
                     title,
@@ -660,6 +668,14 @@ pub fn clear() {
     PENDING.with_borrow_mut(|q| q.clear());
 }
 pub fn read_notice(id: u64) {
+    if let Some(app) = notice(id).and_then(|n| n.app)
+        && notifications::activate(&app).is_ok()
+    {
+        if ACTIVE.get() == Some(id) {
+            finish(NIN_BALLOONHIDE);
+        }
+        return;
+    }
     if ACTIVE.get() == Some(id) {
         finish(NIN_BALLOONUSERCLICK);
     } else if notice(id).is_some() {

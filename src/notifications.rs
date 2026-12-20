@@ -12,7 +12,7 @@ use windows::{
         NotificationKinds, UserNotification,
     },
 };
-type Message = (String, String);
+type Message = (String, String, String);
 thread_local! {
     static INBOX:RefCell<Option<Receiver<Message>>>=const{RefCell::new(None)};
     static PACKAGED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
@@ -44,7 +44,8 @@ pub fn request() {
     }
 }
 fn content(item: &UserNotification) -> windows::core::Result<Message> {
-    let app = item.AppInfo()?.DisplayInfo()?.DisplayName()?.to_string();
+    let info = item.AppInfo()?;
+    let app = info.DisplayInfo()?.DisplayName()?.to_string();
     let binding = item
         .Notification()?
         .Visual()?
@@ -56,10 +57,30 @@ fn content(item: &UserNotification) -> windows::core::Result<Message> {
         .map(|s| s.to_string())
         .collect::<Vec<_>>()
         .join(" · ");
-    Ok((app, text.replace(['\r', '\n'], " ")))
+    Ok((
+        app,
+        text.replace(['\r', '\n'], " "),
+        info.AppUserModelId()?.to_string(),
+    ))
 }
 fn watch(tx: mpsc::SyncSender<Message>) -> windows::core::Result<()> {
     let listener = Listener::Current()?;
+    let (wake, changed) = mpsc::sync_channel(1);
+    let listener_event = listener
+        .NotificationChanged(&windows::Foundation::TypedEventHandler::new(move |_, _| {
+            let _ = wake.try_send(());
+            Ok(())
+        }))
+        .ok();
+    struct Subscription<'a>(&'a Listener, Option<i64>);
+    impl Drop for Subscription<'_> {
+        fn drop(&mut self) {
+            if let Some(token) = self.1 {
+                let _ = self.0.RemoveNotificationChanged(token);
+            }
+        }
+    }
+    let _subscription = Subscription(&listener, listener_event);
     let mut previous = None::<std::collections::HashSet<(u32, i64)>>;
     while listener.GetAccessStatus()? == Access::Allowed {
         let mut current = std::collections::HashSet::new();
@@ -78,7 +99,14 @@ fn watch(tx: mpsc::SyncSender<Message>) -> windows::core::Result<()> {
             }
         }
         previous = Some(current);
-        std::thread::sleep(std::time::Duration::from_secs(3));
+        let timeout = std::time::Duration::from_secs(3);
+        if listener_event.is_some() {
+            if changed.recv_timeout(timeout) == Err(mpsc::RecvTimeoutError::Disconnected) {
+                return Ok(());
+            }
+        } else {
+            std::thread::sleep(timeout);
+        }
     }
     Ok(())
 }
@@ -89,7 +117,7 @@ pub fn drain() {
     INBOX.with_borrow_mut(|slot| {
         if let Some(rx) = slot {
             match rx.try_recv() {
-                Ok((title, body)) => tray::queue(0, title, body),
+                Ok((title, body, app)) => tray::modern(title, body, app),
                 Err(mpsc::TryRecvError::Disconnected) => *slot = None,
                 _ => {}
             }
@@ -107,4 +135,44 @@ pub fn drain() {
             });
         }
     })
+}
+
+pub fn activate(app: &str) -> windows::core::Result<()> {
+    use windows::{
+        Win32::{
+            System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance},
+            UI::Shell::{AO_NONE, ApplicationActivationManager, IApplicationActivationManager},
+        },
+        core::PCWSTR,
+    };
+    unsafe {
+        let manager: IApplicationActivationManager =
+            CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
+        manager.ActivateApplication(PCWSTR(wide(app).as_ptr()), PCWSTR::null(), AO_NONE)?;
+    }
+    Ok(())
+}
+pub fn register() -> windows::core::Result<()> {
+    use windows::{
+        Foundation::Uri,
+        Management::Deployment::{AddPackageOptions, PackageManager},
+        core::HSTRING,
+    };
+    let dir = Path::new(&known(&FOLDERID_LocalAppData))
+        .join("Programs")
+        .join("WinRust");
+    let path = dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace(' ', "%20");
+    let uri = |suffix: &str| Uri::CreateUri(&HSTRING::from(format!("file:///{path}/{suffix}")));
+    let options = AddPackageOptions::new()?;
+    options.SetExternalLocationUri(&uri("")?)?;
+    options.SetAllowUnsigned(true)?;
+    let result = PackageManager::new()?
+        .AddPackageByUriAsync(&uri("WinRust.msix")?, &options)?
+        .join()?;
+    result.ExtendedErrorCode()?.ok()
 }

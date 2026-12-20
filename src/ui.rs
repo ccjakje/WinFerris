@@ -503,6 +503,7 @@ fn files(c: &mut Canvas, s: &State) {
             16,
             match j {
                 0 => "shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}",
+                3 => "shell:Downloads",
                 8 => "shell:MyComputerFolder",
                 _ => &s.folders[index],
             },

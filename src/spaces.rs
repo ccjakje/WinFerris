@@ -1,5 +1,5 @@
-// The system shell owns Task View in companion mode. In standalone mode,
-// minimize inactive windows so even a crash leaves them accessible via Alt+Tab.
+// Only the supervised standalone shell parks windows. The supervisor restores
+// tagged windows if the UI exits before it can restore them itself.
 use super::*;
 use dock::{Item, Window, row};
 #[derive(Clone)]
@@ -10,20 +10,22 @@ pub enum Command {
     Next,
     Select(usize),
     Move(Vec<Window>, usize),
+    Pin(Vec<Window>, bool),
 }
 struct Parked {
     win: Window,
     desktop: usize,
-    restore: bool,
+
     at: std::time::Instant,
 }
 struct Spaces {
     count: usize,
     current: usize,
     parked: Vec<Parked>,
+    pinned: Vec<Window>,
 }
 thread_local! {
-    static SPACES:RefCell<Spaces>=const{RefCell::new(Spaces{count:1,current:0,parked:vec![]})};
+    static SPACES:RefCell<Spaces>=const{RefCell::new(Spaces{count:1,current:0,parked:vec![],pinned:vec![]})};
 }
 pub fn native_shortcut(key: u16) {
     unsafe {
@@ -37,28 +39,61 @@ pub fn native_shortcut(key: u16) {
         }
     }
 }
+
+fn tag(pid: u32) -> Vec<u16> {
+    wide(&format!("WinRust.Parked.{pid}"))
+}
+pub fn parked(h: HWND) -> bool {
+    unsafe { !GetPropW(h, tag(std::process::id()).as_ptr()).is_null() }
+}
+fn unpark(h: HWND, key: *const u16) {
+    unsafe {
+        let mode = RemovePropW(h, key) as usize;
+        if mode == 1 || mode == 2 {
+            ShowWindowAsync(
+                h,
+                if mode == 2 {
+                    SW_SHOWMINNOACTIVE
+                } else {
+                    SW_SHOWNA
+                },
+            );
+        }
+    }
+}
+pub fn recover(pid: u32) {
+    unsafe extern "system" fn visit(h: HWND, l: LPARAM) -> i32 {
+        unpark(h, l as *const u16);
+        1
+    }
+    let key = tag(pid);
+    unsafe {
+        EnumWindows(Some(visit), key.as_ptr() as isize);
+    }
+}
+fn same(a: &Window, b: &Window) -> bool {
+    a.pid == b.pid && a.h == b.h
+}
 pub fn filter(list: &mut Vec<Window>) {
     SPACES.with_borrow_mut(|s| {
-        // A window restored externally joins the current desktop.
-        s.parked.retain(|p| {
-            p.win.valid() && (unsafe { IsIconic(p.win.h) != 0 } || p.at.elapsed().as_millis() < 650)
+        s.pinned.retain(Window::valid);
+        s.parked.retain(|p| unsafe {
+            if !p.win.valid() || !parked(p.win.h) {
+                return false;
+            }
+            if IsWindowVisible(p.win.h) != 0 && p.at.elapsed().as_millis() > 500 {
+                RemovePropW(p.win.h, tag(std::process::id()).as_ptr());
+                return false;
+            }
+            true
         });
-        list.retain(|w| {
-            !s.parked
-                .iter()
-                .any(|p| w.h == p.win.h && w.pid == p.win.pid)
-        });
+        list.retain(|w| !s.parked.iter().any(|p| same(w, &p.win)));
     });
 }
 fn restore(list: Vec<Parked>) {
-    for p in list
-        .into_iter()
-        .rev()
-        .filter(|p| p.restore && p.win.valid())
-    {
-        unsafe {
-            ShowWindowAsync(p.win.h, SW_RESTORE);
-        }
+    let key = tag(std::process::id());
+    for p in list.into_iter().rev().filter(|p| p.win.valid()) {
+        unpark(p.win.h, key.as_ptr());
     }
 }
 pub fn restore_all() {
@@ -67,16 +102,23 @@ pub fn restore_all() {
 impl Spaces {
     fn park(&mut self, windows: Vec<Window>, desktop: usize) {
         for win in windows.into_iter().filter(Window::valid) {
-            let restore = unsafe { IsIconic(win.h) == 0 };
-            if restore {
-                unsafe {
-                    ShowWindowAsync(win.h, SW_SHOWMINNOACTIVE);
+            if self.pinned.iter().any(|p| same(p, &win)) {
+                continue;
+            }
+            let key = tag(std::process::id());
+            unsafe {
+                let mode = if IsIconic(win.h) != 0 { 2usize } else { 1 };
+                if SetPropW(win.h, key.as_ptr(), mode as HANDLE) == 0 {
+                    continue;
+                }
+                if ShowWindowAsync(win.h, SW_HIDE) == 0 {
+                    RemovePropW(win.h, key.as_ptr());
+                    continue;
                 }
             }
             self.parked.push(Parked {
                 win,
                 desktop,
-                restore,
                 at: std::time::Instant::now(),
             });
         }
@@ -99,6 +141,13 @@ impl Spaces {
             Command::Select(n) if n < self.count => n,
             Command::Previous => self.current.saturating_sub(1),
             Command::Next => (self.current + 1).min(self.count - 1),
+            Command::Pin(windows, on) => {
+                self.pinned.retain(|p| !windows.iter().any(|w| same(p, w)));
+                if on {
+                    self.pinned.extend(windows);
+                }
+                return vec![];
+            }
             Command::Move(windows, n) if n < self.count && n != self.current => {
                 self.park(windows, n);
                 return vec![];
@@ -116,7 +165,7 @@ impl Spaces {
     }
 }
 pub fn apply(cmd: Command) {
-    if !state(|s| s.standalone || s.tray_preview) {
+    if !state(|s| s.standalone) {
         return;
     }
     dock::tick();
@@ -163,6 +212,19 @@ pub fn menu(items: &mut Vec<Item>) {
 }
 pub fn move_items(items: &mut Vec<Item>, windows: &[Window]) {
     SPACES.with_borrow(|s| {
+        let pinned = windows.iter().any(|w| s.pinned.iter().any(|p| same(p, w)));
+        items.push(row(
+            "\u{e718}",
+            if pinned {
+                "Only on this desktop"
+            } else {
+                "Show on all desktops"
+            },
+            Action::Space(Command::Pin(windows.to_vec(), !pinned)),
+        ));
+        if pinned {
+            return;
+        }
         for id in (0..s.count).filter(|&id| id != s.current) {
             items.push(row(
                 "\u{e7f4}",
@@ -178,6 +240,7 @@ fn desktop_bounds() {
         count: 1,
         current: 0,
         parked: vec![],
+        pinned: vec![],
     };
     for _ in 0..20 {
         s.change(Command::New, vec![]);
@@ -190,4 +253,39 @@ fn desktop_bounds() {
         s.change(Command::Close, vec![]);
     }
     assert_eq!((s.current, s.count), (0, 1));
+}
+
+#[test]
+fn recovery_marks_only_own_windows() {
+    unsafe {
+        let h = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            wide("STATIC").as_ptr(),
+            null(),
+            WS_POPUP,
+            -200,
+            -200,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null(),
+        );
+        assert!(!h.is_null());
+        let pid = std::process::id();
+        assert_ne!(
+            SetPropW(
+                h,
+                tag(pid).as_ptr(),
+                std::ptr::dangling_mut::<std::ffi::c_void>()
+            ),
+            0
+        );
+        recover(pid.wrapping_add(1));
+        assert!(parked(h));
+        recover(pid);
+        assert!(!parked(h));
+        DestroyWindow(h);
+    }
 }

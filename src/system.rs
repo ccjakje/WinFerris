@@ -193,6 +193,19 @@ pub fn clock() -> (String, String) {
 
 pub fn icon_handle(path: &str, small: bool) -> HICON {
     unsafe {
+        if path == "shell:Downloads" {
+            let mut icon = null_mut();
+            let dll = wide(&format!(r"{}\imageres.dll", known(&FOLDERID_System)));
+            let (large, little) = if small {
+                (null_mut(), &raw mut icon)
+            } else {
+                (&raw mut icon, null_mut())
+            };
+            ExtractIconExW(dll.as_ptr(), -184, large, little, 1);
+            if !icon.is_null() {
+                return icon;
+            }
+        }
         if let Some(id) = path.strip_prefix("tray:") {
             return tray::copy(id.parse().unwrap_or_default());
         }
@@ -457,15 +470,20 @@ pub fn menu_event(msg: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         }
     }
 }
-pub fn native_menu(owner: HWND, path: &str, background: bool) {
+fn string_verb(buf: &[u8]) -> String {
+    let n = buf.iter().position(|v| *v == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase()
+}
+pub fn native_menu(owner: HWND, path: &str, background: bool) -> bool {
     use windows::Win32::{
         Foundation::HWND as H,
         UI::{Shell as shell, WindowsAndMessaging::HMENU as HM},
     };
     unsafe {
+        let mut shown = false;
         let mut id = null_mut();
         if SHParseDisplayName(wide(path).as_ptr(), null_mut(), &mut id, 0, null_mut()) < 0 {
-            return;
+            return false;
         }
         let mut last = null_mut();
         let menu: windows::core::Result<shell::IContextMenu> = shell::SHBindToParent::<
@@ -482,7 +500,23 @@ pub fn native_menu(owner: HWND, path: &str, background: bool) {
         if let Ok(menu) = menu {
             let popup = CreatePopupMenu();
             if !popup.is_null() {
-                if menu.QueryContextMenu(HM(popup), 0, 1, 0x7fff, 0).is_ok() {
+                let mut flags = if GetKeyState(VK_SHIFT as i32) < 0 {
+                    shell::CMF_EXTENDEDVERBS
+                } else {
+                    0
+                };
+                let rename = !background && state(|s| s.entries.iter().any(|e| e.1 == path));
+                if rename {
+                    flags |= shell::CMF_CANRENAME;
+                }
+                if menu
+                    .QueryContextMenu(HM(popup), 0, 1, 0x7fff, flags)
+                    .is_ok()
+                    && GetMenuItemCount(popup) > 0
+                {
+                    shown = true;
+                    AppendMenuW(popup, MF_SEPARATOR, 0, null());
+                    AppendMenuW(popup, MF_STRING, 0x8001, wide("WinRust options").as_ptr());
                     let mut p = POINT::default();
                     GetCursorPos(&mut p);
                     SetForegroundWindow(owner);
@@ -497,7 +531,28 @@ pub fn native_menu(owner: HWND, path: &str, background: bool) {
                         null(),
                     );
                     CONTEXT.with(|c| c.replace(None));
-                    if cmd > 0 {
+                    let mut verb = [0u8; 128];
+                    if (1..=0x7fff).contains(&cmd) {
+                        let _ = menu.GetCommandString(
+                            (cmd - 1) as usize,
+                            shell::GCS_VERBA,
+                            None,
+                            windows::core::PSTR(verb.as_mut_ptr()),
+                            verb.len() as u32,
+                        );
+                    }
+                    let verb = string_verb(&verb);
+                    if cmd == 0x8001 {
+                        crate::popup(MENU);
+                    } else if matches!(
+                        verb.as_str(),
+                        "open" | "explore" | "opennewwindow" | "opennewprocess"
+                    ) && Path::new(path).is_dir()
+                    {
+                        action(FILES, Action::Open(path.into()), 0);
+                    } else if verb == "rename" && rename {
+                        begin_rename(owner);
+                    } else if cmd > 0 {
                         let info = shell::CMINVOKECOMMANDINFO {
                             cbSize: size_of::<shell::CMINVOKECOMMANDINFO>() as u32,
                             hwnd: H(owner),
@@ -505,13 +560,17 @@ pub fn native_menu(owner: HWND, path: &str, background: bool) {
                             nShow: SW_SHOWNORMAL,
                             ..Default::default()
                         };
-                        let _ = menu.InvokeCommand(&info);
+                        if menu.InvokeCommand(&info).is_ok() {
+                            state(|s| s.load(s.dir.clone()));
+                            redraw(owner);
+                        }
                     }
                 }
                 DestroyMenu(popup);
             }
         }
         CoTaskMemFree(id.cast());
+        shown
     }
 }
 
@@ -563,5 +622,16 @@ mod pin_tests {
     fn explorer_link() {
         assert!(is_explorer(r"C:\test\File Explorer.lnk"));
         assert!(!is_explorer(r"C:\test\Other.lnk"))
+    }
+}
+
+#[test]
+fn downloads_icon() {
+    for small in [true, false] {
+        let icon = icon_handle("shell:Downloads", small);
+        assert!(!icon.is_null());
+        unsafe {
+            DestroyIcon(icon);
+        }
     }
 }

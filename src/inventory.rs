@@ -358,11 +358,7 @@ fn startup_entries(mut collect: impl FnMut(&str, &str, bool)) -> Vec<Item> {
                     let name = string(&name);
                     let command = reg(root, run, &name);
                     let (path, args) = split_run(&command).unwrap_or_default();
-                    let path = if Path::new(path).is_absolute() && !path.starts_with(r"\\") {
-                        path.to_owned()
-                    } else {
-                        "stock:2".into()
-                    };
+                    let path = resolve_run(path).unwrap_or_else(|| "stock:2".into());
                     add(name, path, group, args);
                 }
                 RegCloseKey(key);
@@ -384,6 +380,30 @@ fn startup_entries(mut collect: impl FnMut(&str, &str, bool)) -> Vec<Item> {
     }
 }
 
+// No current-directory executable lookup. Resolve bare app names through the
+// registered App Paths or the system directory, never a user document folder.
+fn resolve_run(path: &str) -> Option<String> {
+    let p = Path::new(path);
+    if p.is_absolute() && !path.starts_with(['\\', '/']) {
+        return Some(path.into());
+    }
+    if p.file_name()?.to_str()? != path || !path.to_ascii_lowercase().ends_with(".exe") {
+        return None;
+    }
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let registered = reg(
+            root,
+            &format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{path}"),
+            "",
+        );
+        let target = registered.trim_matches('"');
+        if startup_target(target, false) && Path::new(target).is_file() {
+            return Some(target.to_owned());
+        }
+    }
+    let system = Path::new(&known(&FOLDERID_System)).join(p);
+    system.is_file().then(|| system.display().to_string())
+}
 fn split_run(command: &str) -> Option<(&str, &str)> {
     let command = command.trim();
     if let Some(quoted) = command.strip_prefix('"') {
@@ -410,7 +430,11 @@ fn startup_target(path: &str, folder: bool) -> bool {
     !matches!(
         name.as_str(),
         "winrust.exe" | "winrust-setup.exe" | "explorer.exe"
-    ) && (name.ends_with(".exe") || folder && name.ends_with(".lnk"))
+    ) && (name.ends_with(".exe")
+        || folder
+            && [".lnk", ".url", ".bat", ".cmd", ".com", ".appref-ms"]
+                .iter()
+                .any(|ext| name.ends_with(ext)))
 }
 // Require the exact installer policy, a non-elevated token and a fresh logon ID.
 // Volatile keys disappear on hive unload. No Run/Startup entries are modified.
@@ -478,9 +502,28 @@ fn claim_logon() -> bool {
         disposition == REG_CREATED_NEW_KEY
     }
 }
+fn run_command(path: &str, args: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new(path);
+    cmd.current_dir(known(&FOLDERID_System));
+    if !args.is_empty() {
+        cmd.raw_arg(args);
+    }
+    cmd
+}
+#[test]
+fn startup_child() {
+    let exe = std::env::current_exe().unwrap();
+    let command = format!(r#""{}" --exact inventory::logon_commands"#, exe.display());
+    let (path, args) = split_run(&command).unwrap();
+    assert!(startup_target(path, false));
+    let out = run_command(path, args).output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+}
 pub fn logon() {
-    use std::{collections::HashSet, os::windows::process::CommandExt};
-    if !claim_logon() {
+    use std::collections::HashSet;
+    if unsafe { GetSystemMetrics(SM_CLEANBOOT) } != 0 || !claim_logon() {
         return;
     }
     std::thread::spawn(|| unsafe {
@@ -488,6 +531,7 @@ pub fn logon() {
             return;
         }
         let mut seen = HashSet::new();
+        let mut failed = 0;
         startup_entries(|path, args, folder| {
             if !startup_target(path, folder)
                 || !seen.insert((path.to_lowercase(), args.to_owned()))
@@ -496,7 +540,7 @@ pub fn logon() {
                 return;
             }
             if folder {
-                ShellExecuteW(
+                let result = ShellExecuteW(
                     null_mut(),
                     wide("open").as_ptr(),
                     wide(path).as_ptr(),
@@ -504,20 +548,31 @@ pub fn logon() {
                     null(),
                     SW_SHOWNORMAL,
                 );
-            } else {
-                let mut cmd = std::process::Command::new(path);
-                cmd.current_dir(known(&FOLDERID_System));
-                if !args.is_empty() {
-                    cmd.raw_arg(args);
+                if result as usize <= 32 {
+                    failed += 1;
                 }
-                let _ = cmd.spawn();
+            } else if run_command(path, args).spawn().is_err() {
+                failed += 1;
             }
         });
+        if failed > 0 {
+            let owner = FindWindowW(
+                wide("WinRust.Desktop.v1").as_ptr(),
+                wide("WinRust Dock").as_ptr(),
+            );
+            if !owner.is_null() {
+                PostMessageW(owner, WM_APP + 12, failed, 0);
+            }
+        }
         CoUninitialize();
     });
 }
 #[test]
 fn logon_commands() {
+    assert!(resolve_run("cmd.exe").is_some_and(|p| Path::new(&p).is_absolute()));
+    assert!(resolve_run(r"relative\notepad.exe").is_none());
+    assert!(startup_target(r"C:\Startup\Sample.cmd", true));
+    assert!(!startup_target(r"C:\Startup\Sample.cmd", false));
     assert_eq!(
         split_run(r#""C:\App Data\test.exe" --flag "hi there""#),
         Some((r"C:\App Data\test.exe", r#"--flag "hi there""#))

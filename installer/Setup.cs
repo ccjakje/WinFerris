@@ -10,7 +10,7 @@ using System.Reflection;
 using System.Security.Principal;
 using System.Windows.Forms;
 
-[assembly: AssemblyVersion("0.7.0.0")]
+[assembly: AssemblyVersion("0.8.0.0")]
 [assembly: AssemblyProduct("WinRust Setup")]
 [assembly: AssemblyCompany("ccjakje")]
 
@@ -45,12 +45,28 @@ sealed class Setup : Form {
         } finally { if (File.Exists(temp)) File.Delete(temp); }
     }
 
+    static readonly bool IdentityTest=Assembly.GetExecutingAssembly().GetManifestResourceNames().Contains("WinRust.msix");
+    static void RegisterTestIdentity() {
+        if (!Confirm("Install the development build for this account and request registration of its unsigned test MSIX? This does not change the sign-in shell.")) return;
+        Install();
+        using (var proc = Process.Start(new ProcessStartInfo(App, "--register-test-identity"){UseShellExecute=false})) {
+            proc.WaitForExit();
+            if(proc.ExitCode==0) MessageBox.Show("Registered. Restart WinRust and choose Allow Windows notifications in the standalone notification center.",Caption);
+        }
+    }
     static void Install() { Extract(Root); }
     static void Extract(string root) {
         Directory.CreateDirectory(root);
         Write(Path.Combine(root,"WinRust-Setup.exe"), File.ReadAllBytes(Application.ExecutablePath));
         Write(Path.Combine(root,"LICENSE"), ReadLicense());
         Write(Path.Combine(root,"WinRust.exe"), Payload());
+        if (IdentityTest) {
+            using(var input=Assembly.GetExecutingAssembly().GetManifestResourceStream("WinRust.msix"))
+            using(var buffer=new MemoryStream()){
+                input.CopyTo(buffer);
+                Write(Path.Combine(root,"WinRust.msix"),buffer.ToArray());
+            }
+        }
     }
 
     static byte[] ReadLicense() {
@@ -124,16 +140,17 @@ sealed class Setup : Form {
     static void Error(Exception e) { MessageBox.Show(e.Message,Caption,MessageBoxButtons.OK,MessageBoxIcon.Error); }
     Setup() {
         Text=Caption; Font=new Font("Segoe UI",10); AutoScaleMode=AutoScaleMode.Dpi;
-        ClientSize=new Size(492,402); StartPosition=FormStartPosition.CenterScreen;
+        ClientSize=new Size(492,IdentityTest ? 450 : 402); StartPosition=FormStartPosition.CenterScreen;
         FormBorderStyle=FormBorderStyle.FixedDialog; MaximizeBox=false;
         BackColor=Color.FromArgb(30,31,34); ForeColor=Color.WhiteSmoke;
-        Controls.Add(new Label{Left=26,Top=20,Width=440,Height=40,Text="WinRust   0.7",Font=new Font("Segoe UI Semibold",19)});
+        Controls.Add(new Label{Left=26,Top=20,Width=440,Height=40,Text="WinRust   0.8",Font=new Font("Segoe UI Semibold",19)});
         status.SetBounds(28,66,440,27);status.ForeColor=Color.LightSkyBlue;Controls.Add(status);Status();
         AddButton(104,"Install or update for this account",delegate {Install();MessageBox.Show("Installed in "+Root+"\nSign-in settings are unchanged.",Caption);});
         AddButton(152,"Run alongside Explorer",delegate { Install(); Process.Start(App); });
         AddButton(200,"Use WinRust at next sign-in   ·   Experimental",delegate { Change(true); });
         AddButton(248,"Restore Windows Explorer at next sign-in",delegate { Change(false); });
-        Controls.Add(new Label{Left=28,Top=310,Width=438,Height=79,Text="Recovery   ·   Ctrl+Shift+Esc → Run new task\r\n"+Recovery,ForeColor=Color.Silver});
+        if(IdentityTest) AddButton(296,"Register optional notification package (test)",RegisterTestIdentity);
+        Controls.Add(new Label{Left=28,Top=IdentityTest ? 358 : 310,Width=438,Height=79,Text="Recovery   ·   Ctrl+Shift+Esc → Run new task\r\n"+Recovery,ForeColor=Color.Silver});
     }
     [STAThread] static int Main(string[] args) {
         try {
@@ -154,7 +171,7 @@ sealed class Setup : Form {
                     Extract(folder);
                     if(!File.ReadAllBytes(Path.Combine(folder,"WinRust.exe")).SequenceEqual(Payload())) return 1;
                 } finally {
-                    foreach (var name in new[]{"WinRust.exe","WinRust-Setup.exe","LICENSE"}) File.Delete(Path.Combine(folder,name));
+                    foreach (var name in new[]{"WinRust.exe","WinRust-Setup.exe","WinRust.msix","LICENSE"}) File.Delete(Path.Combine(folder,name));
                     Directory.Delete(folder);
                 }
                 if (Payload().Length==0 || ReadLicense().Length==0 || !ShouldChange(null,true) || !ShouldChange(Command,false) || ShouldChange(Command,true) || ShouldChange(null,false)) return 1;

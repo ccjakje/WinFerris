@@ -195,21 +195,78 @@ fn standalone() {
                     );
                 }
             }
+            assert_eq!(GetWindowLongW(window, GWL_STYLE) as u32 & WS_THICKFRAME, 0);
+            let xy = |x: i32, y: i32| ((y << 16) | (x & 0xffff)) as isize;
+            SendMessageW(
+                window,
+                WM_NCLBUTTONDOWN,
+                HTBOTTOMRIGHT as usize,
+                xy(bounds.right - 2, bounds.bottom - 2),
+            );
+            SendMessageW(
+                window,
+                WM_MOUSEMOVE,
+                1,
+                xy(
+                    bounds.right - bounds.left - 26,
+                    bounds.bottom - bounds.top - 18,
+                ),
+            );
+            SendMessageW(window, WM_LBUTTONUP, 0, 0);
+            let mut after = RECT::default();
+            GetWindowRect(window, &mut after);
+            assert_eq!(
+                (after.right, after.bottom),
+                (bounds.right - 24, bounds.bottom - 16)
+            );
             SendMessageW(window, WM_SYSCOMMAND, SC_MAXIMIZE as usize, 0);
             assert_ne!(IsZoomed(window), 0);
             SendMessageW(window, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
             assert_eq!(IsZoomed(window), 0);
         }
-        for (command, minimized) in [(7, true), (9, false), (10, true), (8, false)] {
+        for (command, hidden) in [(7, true), (9, false), (10, true), (8, false)] {
             PostMessageW(bar, WM_HOTKEY, command, 0);
             for _ in 0..60 {
-                if (IsIconic(files) != 0) == minimized {
+                if (IsWindowVisible(files) == 0) == hidden {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(40));
             }
-            assert_eq!(IsIconic(files) != 0, minimized, "desktop command {command}");
+            assert_eq!(
+                IsWindowVisible(files) == 0,
+                hidden,
+                "desktop command {command}"
+            );
         }
+        // Open the Windows context menu on the Downloads sidebar shortcut.
+        // Cancel without invoking a verb or changing any files.
+        PostMessageW(files, WM_RBUTTONUP, 0, (227 << 16) | 60);
+        let mut native = false;
+        for _ in 0..65 {
+            let popup = FindWindowW(wide("#32768").as_ptr(), null());
+            if !popup.is_null() && IsWindowVisible(popup) != 0 {
+                let hm = SendMessageW(popup, 0x01e1, 0, 0) as HMENU; // MN_GETHMENU
+                let mut git = 0;
+                for pos in 0..GetMenuItemCount(hm) {
+                    let mut label = [0u16; 256];
+                    let n = GetMenuStringW(hm, pos as u32, label.as_mut_ptr(), 256, MF_BYPOSITION);
+                    if String::from_utf16_lossy(&label[..n as usize])
+                        .to_lowercase()
+                        .contains("git")
+                    {
+                        git += 1;
+                    }
+                }
+                println!(
+                    "Native folder menu: {} entries including {git} Git entries",
+                    GetMenuItemCount(hm)
+                );
+                native = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        PostMessageW(files, WM_CANCELMODE, 0, 0);
         PostMessageW(bar, WM_CLOSE, 0, 0);
         assert_eq!(WaitForSingleObject(info.hProcess, 10000), WAIT_OBJECT_0);
         let mut code = 0;
@@ -218,5 +275,6 @@ fn standalone() {
         CloseHandle(info.hProcess);
         assert_ne!(SetThreadDesktop(old), 0);
         CloseDesktop(desk);
+        assert!(native, "Windows folder context menu did not appear");
     }
 }
