@@ -1,0 +1,149 @@
+//! Exercise the real UI on a separate, never activated desktop. No policy changes.
+use std::{
+    ptr::{null, null_mut},
+    time::Duration,
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    System::Threading::*,
+    UI::{Shell::*, WindowsAndMessaging::*},
+};
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn CreateDesktopW(
+        name: *const u16,
+        device: *const u16,
+        mode: *const std::ffi::c_void,
+        flags: u32,
+        access: u32,
+        security: *const std::ffi::c_void,
+    ) -> HANDLE;
+    fn SetThreadDesktop(h: HANDLE) -> i32;
+    fn GetThreadDesktop(id: u32) -> HANDLE;
+    fn CloseDesktop(h: HANDLE) -> i32;
+}
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+#[test]
+#[ignore = "requires desktop creation rights"]
+fn standalone() {
+    unsafe {
+        let old = GetThreadDesktop(GetCurrentThreadId());
+        let mut name = wide(&format!("WinRustIsolated{}", std::process::id()));
+        let desk = CreateDesktopW(name.as_ptr(), null(), null(), 0, 0x83, null());
+        assert!(!desk.is_null(), "CreateDesktop {}", GetLastError());
+        assert_ne!(SetThreadDesktop(desk), 0);
+        assert!(GetShellWindow().is_null());
+        let exe = env!("CARGO_BIN_EXE_winrust");
+        let si = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: name.as_mut_ptr(),
+            ..Default::default()
+        };
+        let mut info = PROCESS_INFORMATION::default();
+        let mut command = wide(&format!("\"{exe}\" --shell-session --smoke"));
+        assert_ne!(
+            CreateProcessW(
+                wide(exe).as_ptr(),
+                command.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                0,
+                null(),
+                null(),
+                &si,
+                &mut info
+            ),
+            0,
+            "CreateProcess {}",
+            GetLastError()
+        );
+        CloseHandle(info.hThread);
+        let win = |n: &str| FindWindowW(wide("WinRust.Desktop.v1").as_ptr(), wide(n).as_ptr());
+        let wait = |n: &str| {
+            for _ in 0..60 {
+                let h = win(n);
+                if !h.is_null() && IsWindowVisible(h) != 0 {
+                    return h;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("Missing {n}")
+        };
+        let bar = wait("WinRust Dock");
+        wait("WinRust Desktop");
+        for _ in 0..20 {
+            if !FindWindowW(wide("Shell_TrayWnd").as_ptr(), null()).is_null() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let owner = CreateWindowExW(
+            0,
+            wide("STATIC").as_ptr(),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null(),
+        );
+        assert!(!owner.is_null());
+        let mut icon = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: owner,
+            uID: 7,
+            uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE,
+            uCallbackMessage: WM_APP + 7,
+            hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+            ..Default::default()
+        };
+        icon.szTip[0] = 65;
+        assert_ne!(Shell_NotifyIconW(NIM_ADD, &icon), 0, "external add");
+        icon.Anonymous.uVersion = 4;
+        assert_ne!(Shell_NotifyIconW(NIM_SETVERSION, &icon), 0);
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut r = RECT::default();
+        GetClientRect(bar, &mut r);
+        let mut host = bar;
+        let x = if r.right >= GetSystemMetrics(SM_CXSCREEN) - 10 {
+            r.right - 214
+        } else {
+            host = wait("WinRust Tray");
+            18
+        };
+        PostMessageW(host, WM_RBUTTONUP, 0, (((r.bottom / 2) << 16) | x) as isize);
+        let mut found = false;
+        for _ in 0..40 {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, owner, WM_APP + 7, WM_APP + 7, PM_REMOVE) != 0 {
+                found |= msg.lParam as u32 == ((7 << 16) | WM_CONTEXTMENU);
+            }
+            if found {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(found, "tray right-click callback");
+        assert_ne!(Shell_NotifyIconW(NIM_DELETE, &icon), 0);
+        DestroyWindow(owner);
+        PostMessageW(bar, WM_APP + 10, 0, 0);
+        wait("WinRust Start");
+        PostMessageW(bar, WM_APP + 10, 1, 0);
+        wait("WinRust");
+        PostMessageW(bar, WM_CLOSE, 0, 0);
+        assert_eq!(WaitForSingleObject(info.hProcess, 10000), WAIT_OBJECT_0);
+        let mut code = 0;
+        GetExitCodeProcess(info.hProcess, &mut code);
+        assert_eq!(code, 0);
+        CloseHandle(info.hProcess);
+        assert_ne!(SetThreadDesktop(old), 0);
+        CloseDesktop(desk);
+    }
+}

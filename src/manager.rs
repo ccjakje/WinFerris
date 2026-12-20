@@ -536,7 +536,6 @@ pub fn render(c: &mut Canvas, m: &Manager) {
     use Action::*;
     let (w, h) = (c.w, c.h);
     let side = if m.collapsed || w < 950 { 49 } else { 242 };
-    c.fill(R(0, 0, w, h), 0x202123, 0);
     c.fill(R(side, 41, w - side, h - 41), 0x19191b, 9);
     c.icon(19, 13, 16, &executable());
     c.text(R(56, 0, 133, 41), "Task Manager", 12, WHITE, false);

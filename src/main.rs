@@ -18,12 +18,14 @@ use windows_sys::Win32::{
 mod dock;
 mod draw;
 mod inventory;
+mod keys;
 mod manager;
 mod metrics;
 const MANAGER: usize = 6;
 const SURFACE: usize = 7;
 const COUNT: usize = 8;
 mod system;
+mod tray;
 mod ui;
 use draw::*;
 use system::*;
@@ -46,6 +48,9 @@ enum Action {
     Browser(String, &'static str),
     Settings,
     Preference(usize),
+    Alpha(i32),
+    Overflow,
+    Notify(u64),
     HidePopup,
     More,
 
@@ -76,6 +81,7 @@ enum Action {
     ClearHistory,
     Pick(String),
     RunTask,
+    Setup,
     CloseApp,
     Desktop,
     DeskRefresh,
@@ -91,6 +97,11 @@ enum Action {
 struct State {
     manager: manager::Manager,
     standalone: bool,
+    tray_preview: bool,
+    tray_open: bool,
+    tray_icons: Vec<u64>,
+    connected: bool,
+    muted: bool,
     desktop: Vec<(String, String, bool)>,
     desk_offset: usize,
     desk_selection: String,
@@ -114,6 +125,7 @@ struct State {
     menu_offset: usize,
     loading: bool,
     pin_error: bool,
+    import_disabled: bool,
     pending: Option<std::sync::mpsc::Receiver<Option<StartLayout>>>,
     apps: Vec<(String, String)>,
     recent: Vec<String>,
@@ -253,6 +265,14 @@ fn work() -> RECT {
 }
 fn refresh_pins() {
     unsafe {
+        if std::env::args().any(|a| a == "--smoke") {
+            let h = state(|s| {
+                s.bar.reload();
+                s.win[DOCK]
+            });
+            PostMessageW(h, WM_APP, 0, 0);
+            return;
+        }
         if state(|s| s.loading) {
             return;
         }
@@ -265,9 +285,12 @@ fn refresh_pins() {
             s.win[DOCK]
         });
         PostMessageW(h, WM_APP, 0, 0);
+        let offline = state(|s| {
+            s.standalone || s.import_disabled || std::env::args().any(|a| a == "--no-powershell")
+        });
         SetTimer(h, 23, 100, None);
         std::thread::spawn(move || {
-            let _ = tx.send(start_pins());
+            let _ = tx.send(start_pins(offline));
         });
     }
 }
@@ -293,7 +316,8 @@ fn layout_on(r: RECT) -> [R; COUNT] {
     } else {
         R(r.left, r.bottom - bh, w, bh)
     };
-    let tx = r.right - 240;
+    let tray_width = state(|s| s.bar.tray_width);
+    let tx = r.right - 240 - tray_width;
     let ty = r.bottom
         - if !floating {
             bh
@@ -305,7 +329,7 @@ fn layout_on(r: RECT) -> [R; COUNT] {
     [
         R(center - fw / 2, r.top + (h - 74 - fh) / 2, fw, fh),
         taskbar,
-        R(tx, ty, 224, bh),
+        R(tx, ty, 224 + tray_width, bh),
         R(center - 316, taskbar.1 - 12 - sh, 632, sh),
         R(r.right - 438, ty - 14 - 474, 422, 474),
         R(0, 0, 284, 290),
@@ -383,7 +407,7 @@ fn popup(k: usize) {
                 r.3 = height;
                 r.2 = 294;
             } else if state(|s| s.selected.is_empty()) {
-                r.3 = 202;
+                r.3 = if state(|s| s.standalone) { 238 } else { 202 };
                 r.2 = 242;
             }
             let mut p = POINT::default();
@@ -410,7 +434,12 @@ fn action(k: usize, a: Action, x: i32) {
         use Action::*;
         let wins = state(|s| s.win);
         let h = wins[if k == MANAGER { MANAGER } else { FILES }];
-        if (START..=MENU).contains(&k) && !matches!(a, All | Volume | Media(_) | Preference(_)) {
+        if (START..=MENU).contains(&k)
+            && !matches!(
+                a,
+                All | Volume | Media(_) | Alpha(_) | Preference(_) | Notify(_)
+            )
+        {
             ShowWindow(wins[k], SW_HIDE);
         }
         let navigation = k == FILES && matches!(a, Back | Forward | Up | Refresh | Open(_));
@@ -444,6 +473,12 @@ fn action(k: usize, a: Action, x: i32) {
             Pick(key) => state(|s| s.manager.pick = key),
             ClearHistory => state(|s| s.manager.clear_history()),
             ToggleSidebar => state(|s| s.manager.collapsed = !s.manager.collapsed),
+            Setup => {
+                if let Ok(mut path) = std::env::current_exe() {
+                    path.set_file_name("WinRust-Setup.exe");
+                    launch(&path.display().to_string(), None);
+                }
+            }
             RunTask => {
                 popup(START);
                 state(|s| s.run_mode = true);
@@ -521,7 +556,10 @@ fn action(k: usize, a: Action, x: i32) {
                 ShowWindow(h, SW_RESTORE);
                 SetForegroundWindow(h);
             }
-            ReloadPins => refresh_pins(),
+            ReloadPins => {
+                state(|s| s.import_disabled = false);
+                refresh_pins()
+            }
             DockItem(i) => dock::click(i, false),
             Focus(w) => w.activate(false),
             PinApp(path, on) => dock::change(6, Some((path, on))),
@@ -532,6 +570,9 @@ fn action(k: usize, a: Action, x: i32) {
             }
             End(w, path) => dock::end(w, path),
             Settings => dock::settings(),
+            Overflow => tray::overflow(),
+            Notify(serial) => tray::send(serial, false, false),
+            Alpha(delta) => dock::change_alpha(delta),
             Preference(option) => dock::change(option, None),
             HidePopup => {}
             More => {
@@ -545,7 +586,7 @@ fn action(k: usize, a: Action, x: i32) {
                 system::native_menu(h, &path, bg);
                 state(|s| {
                     s.load(s.dir.clone());
-                    if s.standalone {
+                    if s.standalone || s.tray_preview {
                         s.load_desktop();
                         redraw(s.win[SURFACE]);
                     }
@@ -562,8 +603,15 @@ fn action(k: usize, a: Action, x: i32) {
                 );
             }
             Run(p) if k == START && p == manager::executable() => action(k, Manager, x),
-            Run(p) => launch(&p, None),
+            Run(p) => {
+                if let Some(folder) = system::folder_target(&p) {
+                    action(k, Open(folder), x)
+                } else {
+                    launch(&p, None)
+                }
+            }
             Open(p) => {
+                let p = system::folder_target(&p).unwrap_or(p);
                 if !p.is_empty() {
                     state(|s| {
                         s.recent.retain(|v| v != &p);
@@ -613,24 +661,21 @@ fn action(k: usize, a: Action, x: i32) {
                 };
                 launch(&system::terminal(), dir.to_str());
             }
-            Reveal if state(|s| s.standalone) => {
-                let p = state(|s| s.selected.clone());
-                let path = Path::new(&p);
-                let dir = if path.is_dir() {
-                    path
-                } else {
-                    path.parent().unwrap_or(path)
-                };
-                action(k, Open(dir.display().to_string()), x)
-            }
             Reveal => {
                 let p = state(|s| s.selected.clone());
-                let path = Path::new(&p);
-                if path.is_dir() {
-                    launch(&p, None)
-                } else if let Some(dir) = path.parent().and_then(Path::to_str) {
-                    launch(dir, None)
-                }
+                let parent = Path::new(&p)
+                    .parent()
+                    .map(|d| d.display().to_string())
+                    .unwrap_or_default();
+                action(k, Open(parent), x);
+                let mut r = RECT::default();
+                GetClientRect(h, &mut r);
+                state(|s| {
+                    if let Some(i) = s.entries.iter().position(|v| v.1 == p) {
+                        s.scroll = i.saturating_sub(((r.bottom - 115) / 29).max(1) as usize / 2);
+                    }
+                    s.selected = p;
+                });
             }
             Props => {
                 SHObjectProperties(
@@ -693,6 +738,7 @@ fn input(k: usize, msg: &MSG) {
             WM_RBUTTONUP if k == SURFACE => {
                 let item = hit();
                 state(|s| {
+                    s.tray_open = false;
                     s.bar.menu.clear();
                     s.desk_menu = item.is_none();
                     s.selected = match item {
@@ -704,7 +750,7 @@ fn input(k: usize, msg: &MSG) {
                 redraw(h);
                 popup(MENU);
             }
-            WM_LBUTTONDBLCLK if k == DOCK => {}
+            WM_LBUTTONDBLCLK if k == DOCK && !matches!(hit(), Some(Action::Notify(_))) => {}
             WM_LBUTTONDBLCLK if (k == FILES || k == MANAGER) && y < 30 && hit().is_none() => {
                 action(k, Action::Max, x)
             }
@@ -737,6 +783,20 @@ fn input(k: usize, msg: &MSG) {
                     SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
                 }
             }
+            WM_RBUTTONUP | WM_LBUTTONDBLCLK
+                if k == MENU || matches!(hit(), Some(Action::Notify(_))) =>
+            {
+                if let Some(Action::Notify(serial)) = hit() {
+                    if k == MENU {
+                        ShowWindow(h, SW_HIDE);
+                    }
+                    tray::send(
+                        serial,
+                        msg.message == WM_RBUTTONUP,
+                        msg.message == WM_LBUTTONDBLCLK,
+                    );
+                }
+            }
             WM_RBUTTONUP if k == DOCK || k == TRAY => {
                 if let Some(Action::DockItem(i)) = hit() {
                     dock::click(i, true);
@@ -744,6 +804,7 @@ fn input(k: usize, msg: &MSG) {
                 }
                 state(|s| {
                     s.desk_menu = false;
+                    s.tray_open = false;
                     s.bar.menu.clear();
                     s.selected.clear()
                 });
@@ -758,6 +819,7 @@ fn input(k: usize, msg: &MSG) {
                 if !path.is_empty() {
                     state(|s| {
                         s.desk_menu = false;
+                        s.tray_open = false;
                         s.bar.menu.clear();
                         s.selected = path
                     });
@@ -863,6 +925,17 @@ fn input(k: usize, msg: &MSG) {
                 action(k, Action::Props, x)
             }
             WM_KEYDOWN => match msg.wParam as u16 {
+                VK_L if k == FILES && GetKeyState(VK_CONTROL.into()) < 0 => {
+                    action(k, Action::RunTask, x)
+                }
+                VK_LEFT | VK_RIGHT
+                    if k == MENU
+                        && state(|s| {
+                            s.hits[k].iter().any(|(_, a)| matches!(a, Action::Alpha(_)))
+                        }) =>
+                {
+                    dock::change_alpha(if msg.wParam as u16 == VK_LEFT { -1 } else { 1 })
+                }
                 VK_RETURN if k == MENU && state(|s| !s.selected.is_empty()) => {
                     action(k, Action::Open(state(|s| s.selected.clone())), x)
                 }
@@ -1069,6 +1142,18 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 redraw(h);
                 0
             }
+            n if n == WM_APP + 10 && k == DOCK => {
+                action(
+                    DOCK,
+                    if w == 1 {
+                        Action::Files
+                    } else {
+                        Action::Show(START)
+                    },
+                    0,
+                );
+                0
+            }
             WM_HOTKEY if k == DOCK => {
                 let cmd = match w {
                     1 => Action::Files,
@@ -1080,6 +1165,79 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 0
             }
             WM_MOUSEACTIVATE if k == DOCK || k == TRAY => MA_NOACTIVATE as isize,
+            WM_TIMER if k == DOCK && w == 27 => {
+                if STATE.with(|slot| slot.try_borrow_mut().is_err()) {
+                    return 0;
+                }
+                KillTimer(h, 27);
+                tray::clean();
+                draw::clear_tray();
+                let ids = tray::visible();
+                let menu = state(|s| {
+                    if ids != s.tray_icons {
+                        s.bar.tray_width = ids.len() as i32 * 28;
+                        s.tray_icons = ids;
+                        PostMessageW(h, WM_APP, 0, 0);
+                    }
+                    redraw(h);
+                    redraw(s.win[TRAY]);
+                    for &(other, _) in &s.bar.mirrors {
+                        redraw(other);
+                    }
+                    s.tray_open.then_some(s.win[MENU])
+                });
+                if let Some(menu) = menu
+                    && IsWindowVisible(menu) != 0
+                {
+                    let height = state(|s| {
+                        s.bar.menu = tray::rows();
+                        s.menu_offset = s.menu_offset.min(s.bar.menu.len().saturating_sub(1));
+                        dock::height(&s.bar.menu)
+                    });
+                    let mut r = RECT::default();
+                    GetWindowRect(menu, &mut r);
+                    let bounds = area(MonitorFromWindow(menu, MONITOR_DEFAULTTONEAREST));
+                    let height = height.min(r.bottom - bounds.top);
+                    SetWindowPos(
+                        menu,
+                        null_mut(),
+                        r.left,
+                        r.bottom - height,
+                        r.right - r.left,
+                        height,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                    redraw(menu);
+                }
+                0
+            }
+            WM_TIMER if k == DOCK && w == 26 => {
+                let mut flags = 0;
+                let connected = windows_sys::Win32::System::EventNotificationService::IsNetworkAlive(
+                    &mut flags,
+                ) != 0;
+                let muted = system::muted();
+                if STATE.with(|slot| {
+                    slot.try_borrow()
+                        .is_ok_and(|s| s.tray_icons != tray::visible())
+                }) {
+                    SetTimer(h, 27, 80, None);
+                }
+                STATE.with(|slot| {
+                    if let Ok(mut s) = slot.try_borrow_mut()
+                        && (s.connected != connected || s.muted != muted)
+                    {
+                        s.connected = connected;
+                        s.muted = muted;
+                        redraw(h);
+                        redraw(s.win[TRAY]);
+                        for &(v, _) in &s.bar.mirrors {
+                            redraw(v);
+                        }
+                    }
+                });
+                0
+            }
             WM_TIMER if k == DOCK && w == 25 => {
                 redraw(h);
                 0
@@ -1112,6 +1270,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                         s.loading = false;
                         s.pending = None;
                         s.pin_error = result.is_none();
+                        s.import_disabled |= s.pin_error;
                         if let Some(pins) = result {
                             s.pins = pins.pins;
                             s.apps = pins.apps;
@@ -1393,6 +1552,7 @@ fn main() {
         .collect();
         state(|s| {
             s.standalone = standalone;
+            s.tray_preview = preview;
             s.apps = apps;
             s.bar.read();
             s.folders = folders;
@@ -1495,10 +1655,35 @@ fn main() {
                 SetTimer(h, 2, 6500, None);
             }
         }
+        let owner = state(|s| s.win[DOCK]);
+        let tray_host = if standalone || preview {
+            tray::host(owner, preview)
+        } else {
+            null_mut()
+        };
+        SetTimer(owner, 26, 3000, None);
+        PostMessageW(owner, WM_TIMER, 26, 0);
+        let hook = if smoke || std::env::args().any(|a| a == "--no-shortcuts") {
+            None
+        } else {
+            keys::start(owner)
+        };
+        if standalone && tray_host.is_null() {
+            MessageBoxW(
+                null_mut(),
+                wide("The notification area could not start. Returning to the system shell.")
+                    .as_ptr(),
+                wide("WinRust").as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+            return;
+        }
         if standalone {
-            let h = state(|s| s.win[DOCK]);
+            let h = owner;
             for (id, key) in [(1, b'E'), (2, b'R'), (3, b'D'), (4, b'S')] {
-                RegisterHotKey(h, id, MOD_WIN | MOD_NOREPEAT, key as u32);
+                if id != 1 || hook.is_none() {
+                    RegisterHotKey(h, id, MOD_WIN | MOD_NOREPEAT, key as u32);
+                }
             }
         }
         refresh_pins();
@@ -1523,6 +1708,10 @@ fn main() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        if !tray_host.is_null() {
+            DestroyWindow(tray_host);
+        }
+        drop(hook);
         state(|s| s.manager.stop());
         for (h, _) in state(|s| std::mem::take(&mut s.bar.mirrors)) {
             DestroyWindow(h);

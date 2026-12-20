@@ -2,6 +2,11 @@ use super::*;
 use Action::*;
 pub fn render(c: &mut Canvas, k: usize, s: &State) {
     let (w, h) = (c.w, c.h);
+    let status = [
+        "\u{e70e}",
+        if s.connected { "\u{e839}" } else { "\u{f384}" },
+        if s.muted { "\u{e74f}" } else { "\u{e767}" },
+    ];
     match k {
         SURFACE => {
             let (pitch, rows, capacity) = desktop_grid(s, w, h);
@@ -96,8 +101,10 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
             dock::render(c, s);
             if !s.bar.floating {
                 let (t, d) = clock();
-                c.hit(R(w - 200, 2, 186, h - 4), Show(CONTROL));
-                for (i, g) in ["\u{e70e}", "\u{e701}", "\u{e767}"].iter().enumerate() {
+                tray::paint(c, &s.tray_icons, w - 200);
+                c.hit(R(w - 200, 2, 31, h - 4), Overflow);
+                c.hit(R(w - 169, 2, 155, h - 4), Show(CONTROL));
+                for (i, g) in status.iter().enumerate() {
                     c.glyph(R(w - 200 + i as i32 * 31, 0, 31, h), g);
                 }
                 c.right(R(w - 103, h / 2 - 17, 81, 17), &t, 12, WHITE);
@@ -108,12 +115,15 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
         }
         TRAY => {
             let (t, d) = clock();
-            c.hit(R(5, 6, w - 10, h - 12), Show(CONTROL));
-            for (i, g) in ["\u{e70e}", "\u{e701}", "\u{e767}"].iter().enumerate() {
-                c.glyph(R(15 + i as i32 * 34, 0, 34, h), g)
+            let shift = s.bar.tray_width;
+            tray::paint(c, &s.tray_icons, shift + 4);
+            c.hit(R(5 + shift, 2, 44, h - 4), Overflow);
+            c.hit(R(49 + shift, 2, w - 54 - shift, h - 4), Show(CONTROL));
+            for (i, g) in status.iter().enumerate() {
+                c.glyph(R(shift + 15 + i as i32 * 34, 0, 34, h), g)
             }
-            c.text(R(119, h / 2 - 17, 90, 17), &t, 13, WHITE, true);
-            c.text(R(119, h / 2, 90, 17), &d, 12, WHITE, true);
+            c.text(R(119 + shift, h / 2 - 17, 90, 17), &t, 13, WHITE, true);
+            c.text(R(119 + shift, h / 2, 90, 17), &d, 12, WHITE, true);
         }
         START => {
             c.fill(R(26, 22, w - 52, 42), 0x212b39, 21);
@@ -273,22 +283,10 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
                 let x = 18 + 200 * (j as i32 % 2);
                 let y = 66 + 61 * (j as i32 / 2);
                 let r = R(x, y, 186, 50);
-                c.fill(r, if j < 2 { 0x55b8ff } else { 0x303b49 }, 13);
+                c.fill(r, 0x303b49, 13);
                 c.hit(r, Run(format!("ms-settings:{uri}")));
-                c.text(
-                    R(x, y, 46, 50),
-                    g,
-                    17,
-                    if j < 2 { 0x0b2539 } else { WHITE },
-                    true,
-                );
-                c.text(
-                    R(x + 47, y, 110, 50),
-                    name,
-                    14,
-                    if j < 2 { 0x0b2539 } else { WHITE },
-                    false,
-                );
+                c.text(R(x, y, 46, 50), g, 17, WHITE, true);
+                c.text(R(x + 47, y, 110, 50), name, 14, WHITE, false);
                 c.glyph(R(x + 155, y, 26, 50), "\u{e76c}");
             }
             c.hit(R(15, 257, w - 30, 44), Run("ms-settings:display".into()));
@@ -328,7 +326,7 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
                     159,
                     "\u{e8bb}",
                     if s.standalone {
-                        "Return to Explorer"
+                        "Explorer for this session"
                     } else {
                         "Exit WinRust"
                     },
@@ -338,6 +336,17 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
                 c.hit(R(6, y, w - 12, 35), a);
                 c.text(R(10, y, 34, 35), g, 15, DIM, true);
                 c.text(R(51, y, w - 60, 35), t, 13, WHITE, false);
+            }
+            if s.standalone {
+                c.hit(R(6, 195, w - 12, 35), Setup);
+                c.glyph(R(10, 195, 34, 35), "\u{e713}");
+                c.text(
+                    R(51, 195, w - 60, 35),
+                    "Manage sign-in shell",
+                    13,
+                    WHITE,
+                    false,
+                );
             }
             c.fill(R(12, 154, w - 24, 1), LINE, 0);
         }
@@ -361,8 +370,8 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
                 (
                     86,
                     "\u{e8a7}",
-                    if path.is_dir() && !s.standalone {
-                        "Open in Windows Explorer"
+                    if path.is_dir() {
+                        "Open parent folder"
                     } else {
                         "Open file location"
                     },
@@ -390,10 +399,26 @@ fn files(c: &mut Canvas, s: &State) {
         (10. * (1. - (t.elapsed().as_secs_f32() / 0.145).min(1.)).powi(3)).round() as i32
     });
     let accent = accent();
-    c.icon(3, 3, 16, "shell:MyComputerFolder");
+    c.icon(
+        3,
+        3,
+        16,
+        if home {
+            "shell:MyComputerFolder"
+        } else {
+            &s.dir
+        },
+    );
     c.text(
         R(24, 0, w - 180, 23),
-        if home { "This PC" } else { &s.dir },
+        if home {
+            "This PC"
+        } else {
+            Path::new(&s.dir)
+                .file_name()
+                .and_then(|v| v.to_str())
+                .unwrap_or(&s.dir)
+        },
         12,
         WHITE,
         false,
@@ -495,9 +520,9 @@ fn files(c: &mut Canvas, s: &State) {
         c.text(R(62, y, 92, 32), title, 12, WHITE, false)
     }
     let y = 436 + s.drives.len() as i32 * 32;
-    c.hit(R(3, y, 153, 32), Run("shell:NetworkPlacesFolder".into()));
+    c.hit(R(3, y, 153, 32), RunTask);
     c.icon(33, y + 8, 16, "shell:NetworkPlacesFolder");
-    c.text(R(54, y, 98, 32), "Network", 12, WHITE, false);
+    c.text(R(54, y, 98, 32), "Network path", 12, WHITE, false);
     if home {
         c.text(R(163, 81, 16, 32), "\u{e70d}", 10, DIM, true);
         c.text(R(182, 81, 290, 32), "Devices and drives", 14, WHITE, false);

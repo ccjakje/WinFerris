@@ -34,6 +34,20 @@ pub fn known(id: &windows_sys::core::GUID) -> String {
         s
     }
 }
+pub fn folder_target(path: &str) -> Option<String> {
+    if path.is_empty() || path.starts_with("shell:") {
+        return None;
+    }
+    let path = if Path::new(path)
+        .extension()
+        .is_some_and(|x| x.eq_ignore_ascii_case("lnk"))
+    {
+        dock::target(path)?
+    } else {
+        path.to_owned()
+    };
+    Path::new(&path).is_dir().then_some(path)
+}
 pub fn launch(path: &str, dir: Option<&str>) {
     unsafe {
         let d = wide(dir.unwrap_or(""));
@@ -179,6 +193,9 @@ pub fn clock() -> (String, String) {
 
 pub fn icon_handle(path: &str, small: bool) -> HICON {
     unsafe {
+        if let Some(id) = path.strip_prefix("tray:") {
+            return tray::copy(id.parse().unwrap_or_default());
+        }
         if let Some(id) = path.strip_prefix("stock:") {
             let mut info = SHSTOCKICONINFO {
                 cbSize: size_of::<SHSTOCKICONINFO>() as u32,
@@ -345,7 +362,16 @@ pub struct StartLayout {
     pub pins: Vec<Pin>,
     pub apps: Vec<(String, String)>,
 }
-pub fn start_pins() -> Option<StartLayout> {
+pub fn start_pins(offline: bool) -> Option<StartLayout> {
+    let path = Path::new(&known(&FOLDERID_LocalAppData))
+        .join("WinRust")
+        .join("start-layout.tsv");
+    if offline {
+        return Some(parse_layout(
+            &std::fs::read_to_string(path).unwrap_or_default(),
+            apps(),
+        ));
+    }
     use std::os::windows::process::CommandExt;
     let ps = Path::new(&known(&FOLDERID_System)).join(r"WindowsPowerShell\v1.0\powershell.exe");
     let output = std::process::Command::new(ps)
@@ -363,6 +389,11 @@ pub fn start_pins() -> Option<StartLayout> {
         return None;
     }
     let text = String::from_utf8(output.stdout).ok()?;
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+    {
+        let _ = std::fs::write(path, &text);
+    }
     Some(parse_layout(&text, apps()))
 }
 
@@ -481,6 +512,24 @@ pub fn native_menu(owner: HWND, path: &str, background: bool) {
             }
         }
         CoTaskMemFree(id.cast());
+    }
+}
+
+pub fn muted() -> bool {
+    unsafe {
+        let Ok(e): windows::core::Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let Ok(device) = e.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+            return false;
+        };
+        let Ok(v): windows::core::Result<IAudioEndpointVolume> = device.Activate(CLSCTX_ALL, None)
+        else {
+            return false;
+        };
+        v.GetMute().is_ok_and(|b| b.as_bool())
     }
 }
 

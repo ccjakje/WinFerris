@@ -204,9 +204,9 @@ impl Canvas<'_> {
                     _ => c,
                 },
                 match c {
-                    0x19191b => 0.28,
+                    0x19191b => 0.045,
                     0x202123 => 0.12,
-                    0x1e1e21 => 0.15,
+                    0x1e1e21 => 0.03,
                     HOVER => 0.28 + 0.46 * self.progress,
                     LINE => 0.8,
                     0x222c3a | 0x212b39 => 0.64,
@@ -347,6 +347,17 @@ impl Canvas<'_> {
         }
     }
 }
+pub fn clear_tray() {
+    GPU.with(|cell| {
+        if let Ok(slot) = cell.try_borrow()
+            && let Some(g) = slot.as_ref()
+        {
+            g.icons
+                .borrow_mut()
+                .retain(|(key, _), _| !key.starts_with("tray:"));
+        }
+    });
+}
 pub fn shutdown() {
     GPU.with(|g| g.replace(None));
 }
@@ -378,7 +389,7 @@ pub unsafe fn paint(hwnd: HWND, k: usize, s: &mut State) {
                 let opacity = if !s.glass[k] {
                     1.
                 } else {
-                    [0.54, 0.35, 0.80][s.bar.opacity]
+                    s.bar.alpha() as f32 / 100.
                 };
                 g.target.Clear(Some(&color(0x202022, opacity)));
                 let mut c = Canvas {

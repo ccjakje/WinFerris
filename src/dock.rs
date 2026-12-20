@@ -45,7 +45,7 @@ pub struct Group {
     pub windows: Vec<Window>,
     pub pinned: bool,
 }
-fn target(path: &str) -> Option<String> {
+pub fn target(path: &str) -> Option<String> {
     use windows::{
         Win32::{
             System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ},
@@ -72,11 +72,12 @@ fn config() -> std::path::PathBuf {
 pub struct Dock {
     pub groups: Vec<Group>,
     pub active: HWND,
-    pub opacity: usize,
+    pub opacity: u8,
     pub size: usize,
     pub labels: bool,
     pub floating: bool,
     pub height: usize,
+    pub tray_width: i32,
     minimized: Vec<Window>,
     pub hits: HashMap<HWND, Vec<(R, Action)>>,
     pub primary_only: bool,
@@ -98,8 +99,11 @@ impl Dock {
                     "standard" => self.height = 2,
                     "roomy" => self.height = 3,
                     "primary" => self.primary_only = true,
-                    "glass" => self.opacity = 1,
-                    "solid" => self.opacity = 2,
+                    "glass" => self.opacity = 35,
+                    "solid" => self.opacity = 80,
+                    _ if line.starts_with("opacity=") => {
+                        self.opacity = line[8..].parse::<u8>().unwrap_or(54).clamp(5, 100)
+                    }
                     "small" => self.size = 1,
                     "large" => self.size = 2,
                     _ if line.starts_with(['+', '-']) => self.overrides.push(line.into()),
@@ -118,7 +122,7 @@ impl Dock {
             "{}\n{}\n{}\n{}\n{}\n{}\n{}",
             ["default", "compact", "standard", "roomy"][self.height],
             if self.floating { "floating" } else { "" },
-            ["normal", "glass", "solid"][self.opacity],
+            format_args!("opacity={}", self.alpha()),
             ["medium", "small", "large"][self.size],
             if self.labels { "labels" } else { "" },
             if self.primary_only { "primary" } else { "" },
@@ -167,6 +171,9 @@ impl Dock {
             });
         }
     }
+    pub fn alpha(&self) -> u8 {
+        if self.opacity == 0 { 54 } else { self.opacity }
+    }
     pub fn pixels(&self) -> i32 {
         [40, 34, 48, 56][self.height]
     }
@@ -181,14 +188,23 @@ impl Dock {
         }
     }
     pub fn slots(&self, w: i32) -> usize {
-        ((w - 158 - if self.floating { 0 } else { 207 }) / self.width()).max(1) as usize
+        ((w - 158
+            - if self.floating {
+                0
+            } else {
+                207 + self.tray_width
+            })
+            / self.width())
+        .max(1) as usize
     }
     pub fn origin(&self, w: i32) -> i32 {
         if self.floating {
             return 0;
         }
         let length = 158 + self.width() * self.groups.len().min(self.slots(w)) as i32;
-        ((w - length) / 2).min(w - 207 - length).max(0)
+        ((w - length) / 2)
+            .min(w - 207 - self.tray_width - length)
+            .max(0)
     }
     pub fn update(&mut self, files: HWND, manager: HWND) -> bool {
         let mut groups = self.pins.clone();
@@ -382,7 +398,7 @@ fn pin_stamp() -> u64 {
 }
 
 pub struct Item(String, String, Option<Action>);
-fn row(icon: &str, label: &str, a: Action) -> Item {
+pub fn row(icon: &str, label: &str, a: Action) -> Item {
     Item(icon.into(), label.into(), Some(a))
 }
 fn line() -> Item {
@@ -398,7 +414,14 @@ pub fn menu(c: &mut Canvas, items: &[Item], offset: usize) {
     let mut y = 7;
     for Item(icon, label, a) in items.iter().skip(offset) {
         if let Some(a) = a {
-            c.hit(R(5, y, c.w - 10, 32), a.clone());
+            if matches!(a, Action::Preference(0)) {
+                for (x, delta, glyph) in [(c.w - 81, -1, "\u{e76b}"), (c.w - 43, 1, "\u{e76c}")] {
+                    c.hit(R(x, y, 34, 32), Action::Alpha(delta));
+                    c.glyph(R(x, y, 34, 32), glyph);
+                }
+            } else {
+                c.hit(R(5, y, c.w - 10, 32), a.clone());
+            }
             if icon.chars().count() == 1 {
                 c.text(R(9, y, 33, 32), icon, 16, DIM, true)
             } else if !icon.is_empty() {
@@ -587,8 +610,9 @@ pub fn click(i: usize, right: bool) {
     }
     show(items);
 }
-fn show(items: Vec<Item>) {
+pub fn show(items: Vec<Item>) {
     state(|s| {
+        s.tray_open = items.iter().any(|r| matches!(r.2, Some(Action::Notify(_))));
         s.desk_menu = false;
         s.menu_offset = 0;
         s.bar.menu = items;
@@ -618,7 +642,7 @@ pub fn settings() {
             line(),
             row(
                 "\u{e790}",
-                &format!("Opacity     {}", ["54%", "35%", "80%"][d.opacity]),
+                &format!("Opacity       {}%", d.alpha()),
                 Preference(0),
             ),
             row(
@@ -661,7 +685,7 @@ pub fn change(option: usize, pin: Option<(String, bool)>) {
             d.reload();
         } else {
             match option {
-                0 => d.opacity = (d.opacity + 1) % 3,
+                0 => d.opacity = 54,
                 1 => d.size = (d.size + 1) % 3,
                 2 => d.labels = !d.labels,
                 3 => d.primary_only = !d.primary_only,
@@ -782,4 +806,23 @@ pub fn switcher() {
     if !items.is_empty() {
         show(items)
     }
+}
+
+pub fn change_alpha(delta: i32) {
+    state(|s| {
+        s.bar.opacity = (i32::from(s.bar.alpha()) + delta).clamp(5, 100) as u8;
+        let label = format!("Opacity       {}%", s.bar.alpha());
+        for item in &mut s.bar.menu {
+            if matches!(item.2, Some(Action::Preference(0))) {
+                item.1 = label.clone();
+            }
+        }
+        s.bar.save(s.win[DOCK]);
+        for h in s.win {
+            redraw(h);
+        }
+        for &(h, _) in &s.bar.mirrors {
+            redraw(h);
+        }
+    });
 }
