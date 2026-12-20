@@ -454,7 +454,7 @@ impl Channel {
     fn publish(&self, map: &HashMap<u32, (f64, f64)>) {
         let d = self.data();
         d[1].fetch_add(1, SeqCst);
-        for (words, (&pid, &(disk, net))) in d[4..].chunks_exact(3).zip(map) {
+        for (words, (&pid, &(disk, net))) in d[4..].as_chunks::<3>().0.iter().zip(map) {
             words[0].store(pid, SeqCst);
             words[1].store((disk as f32).to_bits(), SeqCst);
             words[2].store((net as f32).to_bits(), SeqCst);
@@ -470,7 +470,12 @@ impl Channel {
             return None;
         }
         let mut map = HashMap::new();
-        for words in d[4..].chunks_exact(3).take(d[2].load(SeqCst) as usize) {
+        for words in d[4..]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .take(d[2].load(SeqCst) as usize)
+        {
             map.insert(
                 words[0].load(SeqCst),
                 (
