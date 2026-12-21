@@ -127,4 +127,4 @@ Copyright © 2026 [ccjakje](https://github.com/ccjakje), original author of WinF
 
 Files registers its current filesystem folder with IShellWindows for Show in folder requests. In standalone mode WinFerris also registers Desktop, Downloads, Documents, Pictures, Music and Videos. A selection request activates Files and selects one item. Other folders, virtual locations, multi-selection and apps that launch explorer.exe directly may behave differently. Registration depends on the system ShellWindows COM service. Companion mode leaves Windows folder associations untouched.
 
-The COM adapter in src/shellwin.rs is adapted from [HuhDept/WinRust](https://github.com/HuhDept/WinRust/blob/300ecd277d95cbd7da37a56964baec034501242f/plugins/rust-explorer/src/shellwin.rs). See [third-party notices](THIRD-PARTY-NOTICES.txt).
+License information for the shell window adapter is in [third-party notices](THIRD-PARTY-NOTICES.txt).

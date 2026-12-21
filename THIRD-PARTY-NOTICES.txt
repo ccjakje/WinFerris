@@ -1,5 +1,4 @@
-Shell window integration adapted from HuhDept/WinRust
-https://github.com/HuhDept/WinRust/blob/300ecd277d95cbd7da37a56964baec034501242f/plugins/rust-explorer/src/shellwin.rs
+Shell window integration (src/shellwin.rs)
 
 MIT License
 

@@ -1,4 +1,3 @@
-// Adapted from HuhDept/WinRust 300ecd2, plugins/rust-explorer/src/shellwin.rs
 // Copyright (c) 2026 Lemxy, MIT. See THIRD-PARTY-NOTICES.txt.
 //! Makes the file manager findable as a shell window, so `SHOpenFolderAndSelectItems` ("Show in folder" in browsers, chat apps...)
 //! selects the file in it. Explorer finds the window in `IShellWindows` by folder, then asks it for `Document`, the folder-view
