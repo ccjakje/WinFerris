@@ -13,10 +13,14 @@ fn document(path: &Path) -> Option<XmlDocument> {
     }
     let data = std::fs::read(path).ok()?;
     let text = if data.starts_with(&[255, 254]) {
+        let (units, []) = data[2..].as_chunks::<2>() else {
+            return None;
+        };
         String::from_utf16(
-            &data[2..]
-                .chunks_exact(2)
-                .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            &units
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
                 .collect::<Vec<_>>(),
         )
         .ok()?

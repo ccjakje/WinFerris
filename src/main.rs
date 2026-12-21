@@ -1741,7 +1741,7 @@ fn setup_window(h: HWND, k: usize) -> bool {
         attr(DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
         attr(DWMWA_WINDOW_CORNER_PREFERENCE, 2);
         border(h, k);
-        DwmExtendFrameIntoClientArea(
+        if DwmExtendFrameIntoClientArea(
             h,
             &MARGINS {
                 cxLeftWidth: -1,
@@ -1749,12 +1749,15 @@ fn setup_window(h: HWND, k: usize) -> bool {
                 cyTopHeight: -1,
                 cyBottomHeight: -1,
             },
-        ) >= 0
-            && if matches!(k, FILES | MANAGER) {
-                attr(DWMWA_SYSTEMBACKDROP_TYPE, 3) >= 0 || enable_blur(h)
-            } else {
-                enable_blur(h) || attr(DWMWA_SYSTEMBACKDROP_TYPE, 3) >= 0
-            }
+        ) < 0
+        {
+            return false;
+        }
+        // Prefer live acrylic on resizable windows and lighter blur on popups.
+        if matches!(k, FILES | MANAGER) {
+            return attr(DWMWA_SYSTEMBACKDROP_TYPE, 3) >= 0 || enable_blur(h);
+        }
+        enable_blur(h) || attr(DWMWA_SYSTEMBACKDROP_TYPE, 3) >= 0
     }
 }
 fn area(m: HMONITOR) -> RECT {
