@@ -55,8 +55,39 @@ pub fn begin(h: HWND, edge: u32, l: LPARAM) -> bool {
         true
     }
 }
+thread_local! {
+    static NATIVE: Cell<Option<HWND>> = const { Cell::new(None) };
+    static ENTERED: Cell<bool> = const { Cell::new(false) };
+}
+pub fn entered(h: HWND) {
+    if NATIVE.get() == Some(h) {
+        ENTERED.set(true);
+    }
+}
+// Give USER32 the real non-client drag. Keep capture as a fallback for
+// borderless themes that reject SC_SIZE and for sent (non-queued) input.
+pub fn native(h: HWND, edge: u32, l: LPARAM) -> bool {
+    if !(HTLEFT..=HTBOTTOMRIGHT).contains(&edge) || active().is_some() {
+        return false;
+    }
+    unsafe {
+        if IsZoomed(h) != 0 {
+            return false;
+        }
+        ENTERED.set(false);
+        NATIVE.set(Some(h));
+        DefWindowProcW(h, WM_SYSCOMMAND, (SC_SIZE + 1 + edge - HTLEFT) as usize, l);
+        NATIVE.set(None);
+        if ENTERED.get() {
+            draw::drop_drag_surface();
+            redraw(h);
+            return true;
+        }
+    }
+    false
+}
 pub fn active() -> Option<HWND> {
-    DRAG.get().map(|d| d.h)
+    NATIVE.get().or_else(|| DRAG.get().map(|d| d.h))
 }
 pub fn end(h: HWND) {
     if DRAG.get().is_some_and(|d| d.h == h) {
@@ -85,14 +116,12 @@ pub fn handle_input(msg: &MSG) -> bool {
         if msg.message == WM_LBUTTONUP {
             end(msg.hwnd);
         }
-        // WM_PAINT has lower priority than mouse input. Present the new size
-        // before waiting for more input, even during a continuous drag.
-        UpdateWindow(msg.hwnd);
+        // Leave WM_PAINT queued so a burst of movements can coalesce.
     }
     true
 }
 pub fn drag(h: HWND, l: LPARAM) -> bool {
-    if active() != Some(h) {
+    if DRAG.get().is_none_or(|d| d.h != h) {
         return false;
     }
     let mut p = point(l);
@@ -144,5 +173,49 @@ fn apply(h: HWND, p: POINT) {
             d.last = old;
             DRAG.set(Some(d));
         }
+    }
+}
+
+#[test]
+#[ignore = "interactive Windows desktop"]
+fn native_popup() {
+    unsafe extern "system" fn test_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe {
+            if m == WM_ENTERSIZEMOVE {
+                entered(h);
+                PostMessageW(h, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+                PostMessageW(h, WM_LBUTTONUP, 0, 0);
+            }
+            DefWindowProcW(h, m, w, l)
+        }
+    }
+    unsafe {
+        let name = wide("WinRust.NativeResize.Test");
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(test_proc),
+            lpszClassName: name.as_ptr(),
+            hInstance: GetModuleHandleW(null()),
+            ..Default::default()
+        };
+        assert_ne!(RegisterClassW(&class), 0);
+        let h = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            name.as_ptr(),
+            name.as_ptr(),
+            WS_POPUP | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
+            50,
+            50,
+            520,
+            380,
+            null_mut(),
+            null_mut(),
+            class.hInstance,
+            null(),
+        );
+        assert!(!h.is_null());
+        let ok = native(h, HTBOTTOMRIGHT, (429 << 16) | 569);
+        DestroyWindow(h);
+        UnregisterClassW(name.as_ptr(), class.hInstance);
+        assert!(ok);
     }
 }

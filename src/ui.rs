@@ -353,6 +353,11 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
             }
             c.fill(R(12, 154, w - 24, 1), LINE, 0);
         }
+        SUBMENU => {
+            if let Some(m) = &s.file_menu {
+                m.draw_sub(c)
+            }
+        }
         MENU if s.file_menu.is_some() => {
             if let Some(menu) = &s.file_menu {
                 menu.draw(c, s.menu_offset);
@@ -386,7 +391,7 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
                     "",
                     Reveal,
                 ),
-                (128, "\u{e8c8}", "Copy as path", "Ctrl+C", Copy),
+                (128, "\u{e8c8}", "Copy as path", "Ctrl+Shift+C", Copy),
                 (162, "\u{e756}", "Open in Terminal", "", Terminal),
                 (204, "\u{e946}", "Properties", "Alt+Enter", Props),
                 (246, "\u{e8de}", "Show more options", "", More),

@@ -387,6 +387,24 @@ impl Canvas<'_> {
     pub fn label(&self, r: R, s: &str) {
         self.text(r, s, 14, WHITE, false)
     }
+    pub fn menu_icon(&self, r: R, glyph: &str) {
+        self.text(r, glyph, 16, WHITE, true);
+        let R(x, y, _, _) = r;
+        let clip = match glyph {
+            "\u{e8c6}" => R(x + 9, y + 19, 18, 8),
+            "\u{e8c8}" => R(x + 14, y + 9, 13, 12),
+            "\u{e8ac}" => R(x + 17, y + 9, 4, 18),
+            "\u{e72d}" => R(x + 16, y + 9, 11, 11),
+            _ => return,
+        };
+        unsafe {
+            self.renderer
+                .target
+                .PushAxisAlignedClip(&clip.rect(), D2D1_ANTIALIAS_MODE_ALIASED);
+            self.text(r, glyph, 16, 0x71c8f9, true);
+            self.renderer.target.PopAxisAlignedClip();
+        }
+    }
     pub fn glyph(&self, r: R, s: &str) {
         self.text(r, s, 17, WHITE, true)
     }
@@ -458,8 +476,7 @@ pub fn shutdown() {
     GPU.with(|g| g.replace(None));
 }
 
-// Only Files has a fixed left-aligned body. Keep it at device resolution
-// during a drag and anchor the caption and toolbar buttons to the right.
+// Cache a device-resolution surface for the duration of a drag.
 struct DragSurface {
     dc: HDC,
     bitmap: HBITMAP,
@@ -467,6 +484,7 @@ struct DragSurface {
     w: i32,
     h: i32,
     cols: i32,
+    manager_side: Option<i32>,
 }
 impl Drop for DragSurface {
     fn drop(&mut self) {
@@ -478,7 +496,7 @@ impl Drop for DragSurface {
     }
 }
 impl DragSurface {
-    fn new(w: i32, h: i32, cols: i32) -> Option<Self> {
+    fn new(w: i32, h: i32, cols: i32, manager_side: Option<i32>) -> Option<Self> {
         if i64::from(w) * i64::from(h) > 12_000_000 {
             return None;
         }
@@ -518,6 +536,7 @@ impl DragSurface {
                 w,
                 h,
                 cols,
+                manager_side,
             })
         }
     }
@@ -526,6 +545,46 @@ impl DragSurface {
             let blit = |x, y, width, height, sx| {
                 BitBlt(dst, x, y, width, height, self.dc, sx, y, SRCCOPY) != 0
             };
+            if let Some(side) = self.manager_side {
+                // Preserve both alignments without scaling text. The search box stays
+                // centered, command buttons and numeric columns follow the right edge.
+                let middle = (self.w / 3).min(600) + 46;
+                let x = (w - middle) / 2;
+                let right = x + middle;
+                if !(blit(0, 0, x, 41, 0)
+                    && blit(x, 0, middle, 41, (self.w - middle) / 2)
+                    && blit(right, 0, w - right, 41, self.w - (w - right))
+                    && blit(0, 41, side, h - 85, 0)
+                    && BitBlt(dst, 0, h - 44, side, 44, self.dc, 0, self.h - 44, SRCCOPY) != 0
+                    && blit(side, 41, w - side - 400, 50, side)
+                    && blit(w - 400, 41, 400, 50, self.w - 400))
+                {
+                    return false;
+                }
+                let mut left = side;
+                let mut src = side;
+                let mut fraction = 0;
+                for (i, (_, weight, _)) in manager::PROCESS_COLUMNS.iter().enumerate() {
+                    fraction += weight;
+                    let end = side + (w - side) * fraction / 1000;
+                    let src_end = side + (self.w - side) * fraction / 1000;
+                    // Include the following divider in the same transfer.
+                    let start = left + i32::from(left != side);
+                    let width = end - start + i32::from(fraction != 1000);
+                    let sx = if (2..7).contains(&i) {
+                        src_end - width + 1
+                    } else {
+                        src + i32::from(left != side)
+                    };
+                    let ok = blit(start, 91, width, h - 91, sx);
+                    if !ok {
+                        return false;
+                    }
+                    left = end;
+                    src = src_end;
+                }
+                return true;
+            }
             blit(0, 0, w - 129, 32, 0)
                 && blit(w - 129, 0, 129, 32, self.w - 129)
                 && blit(0, 32, w - 267, 46, 0)
@@ -538,30 +597,52 @@ thread_local! {static SURFACE_CACHE:RefCell<Option<DragSurface>>=const{RefCell::
 pub fn drop_drag_surface() {
     SURFACE_CACHE.with_borrow_mut(|cache| *cache = None);
 }
-pub fn prepare_drag(w: i32, h: i32, s: &mut State) -> bool {
+pub fn prepare_drag(k: usize, w: i32, h: i32, s: &mut State) -> bool {
     if w < 520 || h < 380 {
         return false;
     }
-    let cols = if s.dir.is_empty() {
+    let manager_side = if k == MANAGER {
+        if s.manager.page != 0 || w < 800 {
+            return false;
+        }
+        Some(if s.manager.collapsed || w < 950 {
+            49
+        } else {
+            242
+        })
+    } else {
+        None
+    };
+    let cols = if k == FILES && s.dir.is_empty() {
         ((w - 173) / 268).max(1).min(s.drives.len() as i32)
     } else {
         0
     };
     SURFACE_CACHE.with_borrow_mut(|cache| {
-        if cache
-            .as_ref()
-            .is_none_or(|b| b.w < w || b.h < h || b.cols != cols)
-        {
+        if cache.as_ref().is_none_or(|b| {
+            b.w < w
+                || b.h < h
+                || b.cols != cols
+                || b.manager_side != manager_side
+                || (k == MANAGER && b.w - w > 512)
+        }) {
             *cache = None;
-            let width = if cols > 0 && cols < s.drives.len() as i32 {
+            let width = if k == MANAGER {
+                let max = if !s.manager.collapsed && w < 950 {
+                    949
+                } else {
+                    i32::MAX
+                };
+                (w + 128).min(max)
+            } else if cols > 0 && cols < s.drives.len() as i32 {
                 173 + (cols + 1) * 268 - 1
             } else {
                 (w + 383) & !255
             };
-            let Some(b) = DragSurface::new(width, (h + 255) & !127, cols) else {
+            let Some(b) = DragSurface::new(width, (h + 255) & !127, cols, manager_side) else {
                 return false;
             };
-            if unsafe { render(s.win[FILES], b.dc, FILES, s, b.w, b.h, true) }.is_err() {
+            if unsafe { render(s.win[k], b.dc, k, s, b.w, b.h, true) }.is_err() {
                 return false;
             }
             *cache = Some(b);
@@ -581,12 +662,12 @@ pub unsafe fn paint(hwnd: HWND, k: usize, s: &mut State) {
             && ps.rcPaint.right > ps.rcPaint.left
             && ps.rcPaint.bottom > ps.rcPaint.top
         {
-            let cached = if k == FILES && resize::active() == Some(hwnd) {
-                prepare_drag(w, h, s)
+            let cached = if matches!(k, FILES | MANAGER) && resize::active() == Some(hwnd) {
+                prepare_drag(k, w, h, s)
                     && SURFACE_CACHE
                         .with_borrow(|slot| slot.as_ref().is_some_and(|b| b.present(dc, w, h)))
             } else {
-                if k == FILES {
+                if matches!(k, FILES | MANAGER) && resize::active().is_none() {
                     drop_drag_surface();
                 }
                 false

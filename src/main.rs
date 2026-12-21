@@ -28,7 +28,8 @@ mod spaces;
 const MANAGER: usize = 6;
 const SURFACE: usize = 7;
 const NOTICE: usize = 8;
-const COUNT: usize = 9;
+const SUBMENU: usize = 9;
+const COUNT: usize = 10;
 mod system;
 mod tray;
 mod ui;
@@ -65,6 +66,10 @@ enum Action {
     HidePopup,
     More,
     ShellVerb(u32),
+    OpenWith,
+    With(usize),
+    NewWindow(String),
+    Zip(String),
 
     Run(String),
     Open(String),
@@ -107,6 +112,7 @@ enum Action {
 }
 #[derive(Default)]
 struct State {
+    files_only: bool,
     manager: manager::Manager,
     standalone: bool,
     tray_preview: bool,
@@ -350,6 +356,7 @@ fn layout_on(r: RECT) -> [R; COUNT] {
         R(center - mw / 2, r.top + (h - 74 - mh) / 2, mw, mh),
         R(r.left, r.top, w, h),
         R(r.right - 378, taskbar.1 - 128, 364, 116),
+        R(0, 0, 254, 100),
     ]
 }
 fn resize_start(h: HWND) {
@@ -386,7 +393,7 @@ fn popup(k: usize) {
         let windows = state(|s| s.win);
         let h = windows[k];
         for p in &windows[START..=MENU] {
-            if *p != h {
+            if !p.is_null() && *p != h {
                 ShowWindow(*p, SW_HIDE);
             }
         }
@@ -427,7 +434,7 @@ fn popup(k: usize) {
                 };
             } else if let Some(height) = state(|s| s.file_menu.as_ref().map(filemenu::Menu::height))
             {
-                r.2 = 316;
+                r.2 = state(|s| s.file_menu.as_ref().map_or(316, filemenu::Menu::width));
                 r.3 = height;
             } else if state(|s| s.selected.is_empty()) {
                 r.3 = if state(|s| s.standalone) { 238 } else { 202 };
@@ -462,6 +469,11 @@ fn action(k: usize, a: Action, x: i32) {
         use Action::*;
         let wins = state(|s| s.win);
         let h = wins[if k == MANAGER { MANAGER } else { FILES }];
+        if matches!(a, OpenWith) {
+            filemenu::submenu(true);
+            return;
+        }
+        let k = if k == SUBMENU { MENU } else { k };
         let file_menu = if k == MENU {
             state(|s| s.file_menu.take())
         } else {
@@ -532,6 +544,7 @@ fn action(k: usize, a: Action, x: i32) {
             Pause => state(|s| s.manager.paused = !s.manager.paused),
             CloseApp => manager::close_window(h),
             Quit => PostQuitMessage(0),
+            Hide if k == FILES && state(|s| s.files_only) => PostQuitMessage(0),
             Hide => {
                 ShowWindow(h, SW_HIDE);
             }
@@ -606,6 +619,29 @@ fn action(k: usize, a: Action, x: i32) {
             Alpha(delta) => dock::change_alpha(delta),
             Preference(option) => dock::change(option, None),
             HidePopup => {}
+            OpenWith => {}
+            With(i) => {
+                if let Some(menu) = file_menu
+                    && menu.choose(h, i).is_err()
+                    && i != usize::MAX
+                {
+                    filemenu::error(h, "Could not open this file with the selected application.");
+                }
+            }
+            NewWindow(path) => {
+                if std::env::current_exe()
+                    .and_then(|exe| {
+                        std::process::Command::new(exe)
+                            .arg("--files-window")
+                            .arg(path)
+                            .spawn()
+                    })
+                    .is_err()
+                {
+                    filemenu::error(h, "Could not open a new window.");
+                }
+            }
+            Zip(path) => filemenu::archive(h, path),
             ShellVerb(id) => {
                 if let Some(menu) = file_menu {
                     menu.invoke(h, id);
@@ -874,6 +910,11 @@ fn input(k: usize, msg: &MSG) {
                 }
             }
             WM_MOUSEMOVE => {
+                if k == MENU
+                    && let Some(a) = hit()
+                {
+                    filemenu::submenu(matches!(a, Action::OpenWith));
+                }
                 let hover_changed = state(|s| {
                     let old = s.mouse[k];
                     s.mouse[k] = (x, y);
@@ -972,13 +1013,17 @@ fn input(k: usize, msg: &MSG) {
                 redraw(h);
             }
             WM_SYSKEYDOWN
-                if k == MENU
+                if matches!(k, MENU | FILES)
                     && msg.wParam as u16 == VK_RETURN
                     && state(|s| !s.selected.is_empty()) =>
             {
                 action(k, Action::Props, x)
             }
             WM_KEYDOWN => match msg.wParam as u16 {
+                VK_F2 if k == MENU && state(|s| s.file_menu.is_some()) => {
+                    ShowWindow(h, SW_HIDE);
+                    begin_rename(state(|s| s.win[FILES]));
+                }
                 VK_F2 if k == FILES => begin_rename(h),
                 VK_F10 if k == FILES && GetKeyState(VK_SHIFT.into()) < 0 => {
                     let p = state(|s| s.selected.clone());
@@ -997,14 +1042,29 @@ fn input(k: usize, msg: &MSG) {
                 {
                     dock::change_alpha(if msg.wParam as u16 == VK_LEFT { -1 } else { 1 })
                 }
+                VK_UP | VK_DOWN | VK_RETURN if k == MENU && state(|s| s.file_menu.is_some()) => {
+                    filemenu::navigate(msg.wParam as u16)
+                }
                 VK_RETURN if k == MENU && state(|s| !s.selected.is_empty()) => {
                     action(k, Action::Open(state(|s| s.selected.clone())), x)
                 }
-                VK_C if k == MENU
+                VK_RIGHT if k == MENU && state(|s| s.file_menu.is_some()) => {
+                    filemenu::submenu(true)
+                }
+                VK_LEFT | VK_ESCAPE
+                    if k == MENU && IsWindowVisible(state(|s| s.win[SUBMENU])) != 0 =>
+                {
+                    filemenu::submenu(false)
+                }
+                VK_C if matches!(k, MENU | FILES)
                     && GetKeyState(VK_CONTROL.into()) < 0
                     && state(|s| !s.selected.is_empty()) =>
                 {
-                    action(k, Action::Copy, x)
+                    if GetKeyState(VK_SHIFT.into()) < 0 {
+                        action(k, Action::Copy, x)
+                    } else {
+                        filemenu::copy_selected(k);
+                    }
                 }
                 VK_ESCAPE if k == SURFACE => {
                     state(|s| s.desk_selection.clear());
@@ -1026,6 +1086,8 @@ fn input(k: usize, msg: &MSG) {
                         redraw(h);
                     } else if k == FILES && state(|s| !s.filter.is_empty()) {
                         action(k, Action::Search, x)
+                    } else if k == FILES && state(|s| s.files_only) {
+                        PostQuitMessage(0);
                     } else {
                         ShowWindow(h, SW_HIDE);
                     }
@@ -1080,6 +1142,9 @@ fn input(k: usize, msg: &MSG) {
                 _ => {}
             },
             WM_CHAR if k == MANAGER || k == FILES || k == START => {
+                if msg.wParam < 32 && msg.wParam != 8 {
+                    return;
+                }
                 state(|s| {
                     let q = if k == MANAGER {
                         s.manager.offset = 0;
@@ -1128,11 +1193,19 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         if matches!(k, FILES | MANAGER) && GetWindowLongW(h, GWL_STYLE) as u32 & WS_MAXIMIZEBOX != 0
         {
             match m {
-                WM_NCCALCSIZE => return 0,
+                // The whole window is client area. Do not have USER32 copy the old
+                // pixels on a resize, the renderer already supplies the complete frame.
+                WM_NCCALCSIZE => {
+                    return if w != 0 && resize::active() == Some(h) {
+                        WVR_REDRAW as isize
+                    } else {
+                        0
+                    };
+                }
+                WM_ENTERSIZEMOVE => resize::entered(h),
                 // Prime the resize surface only if the pointer settles on an edge.
                 WM_NCMOUSEMOVE
-                    if k == FILES
-                        && (HTLEFT..=HTBOTTOMRIGHT).contains(&(w as u32))
+                    if (HTLEFT..=HTBOTTOMRIGHT).contains(&(w as u32))
                         && resize::active().is_none() =>
                 {
                     SetTimer(h, 31, 45, None);
@@ -1144,21 +1217,21 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     };
                     TrackMouseEvent(&mut track);
                 }
-                0x02a2 if k == FILES => {
+                0x02a2 => {
                     // WM_NCMOUSELEAVE
                     KillTimer(h, 31);
                     if resize::active().is_none() {
                         draw::drop_drag_surface();
                     }
                 }
-                WM_TIMER if k == FILES && w == 31 => {
+                WM_TIMER if w == 31 => {
                     KillTimer(h, 31);
                     if resize::active().is_none() {
                         let mut r = RECT::default();
                         GetClientRect(h, &mut r);
                         STATE.with(|slot| {
                             if let Ok(mut s) = slot.try_borrow_mut() {
-                                draw::prepare_drag(r.right, r.bottom, &mut s);
+                                draw::prepare_drag(k, r.right, r.bottom, &mut s);
                             }
                         });
                     }
@@ -1295,7 +1368,17 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 });
                 0
             }
+            WM_MOUSEACTIVATE if k == SUBMENU => MA_NOACTIVATE as isize,
+            n if n == WM_APP + 13 && k == FILES => {
+                if w == 0 {
+                    filemenu::error(h, "Could not create ZIP archive.");
+                } else {
+                    action(FILES, Action::Refresh, 0);
+                }
+                0
+            }
             WM_SHOWWINDOW if k == MENU && w == 0 => {
+                filemenu::submenu(false);
                 let old = STATE.with(|slot| {
                     slot.try_borrow_mut()
                         .ok()
@@ -1320,7 +1403,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 0
             }
             WM_CLOSE => {
-                if k == DOCK || k == TRAY {
+                if k == DOCK || k == TRAY || (k == FILES && state(|s| s.files_only)) {
                     PostQuitMessage(0)
                 } else {
                     ShowWindow(h, SW_HIDE);
@@ -1738,8 +1821,20 @@ fn main() {
         let standalone = std::env::args().nth(1).as_deref() == Some("--shell-session")
             && GetShellWindow().is_null();
         let class = wide("WinRust.Desktop.v1");
+        let folder = if std::env::args().nth(1).as_deref() == Some("--files-window") {
+            let Some(path) = std::env::args()
+                .nth(2)
+                .filter(|p| Path::new(p).is_absolute() && Path::new(p).is_dir())
+            else {
+                return;
+            };
+            Some(path)
+        } else {
+            None
+        };
+        let files_only = folder.is_some();
         let existing = FindWindowW(class.as_ptr(), wide("WinRust").as_ptr());
-        if !existing.is_null() {
+        if !files_only && !existing.is_null() {
             ShowWindow(existing, SW_RESTORE);
             SetForegroundWindow(existing);
             return;
@@ -1782,7 +1877,7 @@ fn main() {
         if RegisterClassW(&wc) == 0 {
             return;
         }
-        let mut apps = apps();
+        let mut apps = if files_only { vec![] } else { apps() };
         apps.insert(0, ("WinRust Task Manager".into(), manager::executable()));
 
         let folders = [
@@ -1806,15 +1901,26 @@ fn main() {
                 s.load_desktop();
             }
             s.drives = drives();
+            s.files_only = files_only;
+            if let Some(dir) = folder {
+                s.load(dir);
+            }
             s.mouse = [(-1, -1); COUNT]
         });
         let smoke = std::env::args().any(|a| a == "--smoke");
         for (k, r) in layout().into_iter().enumerate() {
+            if files_only && !matches!(k, FILES | START | MENU | SUBMENU) {
+                continue;
+            }
             if k == SURFACE && !standalone && !preview {
                 continue;
             }
             let name = [
-                "WinRust",
+                if files_only {
+                    "WinRust Files"
+                } else {
+                    "WinRust"
+                },
                 "WinRust Dock",
                 "WinRust Tray",
                 "WinRust Start",
@@ -1823,6 +1929,7 @@ fn main() {
                 "WinRust Task Manager",
                 "WinRust Desktop",
                 "WinRust Notification",
+                "WinRust Submenu",
             ][k];
             let ex = if k == SURFACE {
                 WS_EX_TOOLWINDOW
@@ -1831,7 +1938,7 @@ fn main() {
             } else {
                 WS_EX_TOPMOST
                     | WS_EX_TOOLWINDOW
-                    | if k == DOCK || k == TRAY || k == NOTICE {
+                    | if k == DOCK || k == TRAY || k == NOTICE || k == SUBMENU {
                         WS_EX_NOACTIVATE
                     } else {
                         0
@@ -1908,9 +2015,11 @@ fn main() {
         } else {
             null_mut()
         };
-        SetTimer(owner, 26, 3000, None);
-        PostMessageW(owner, WM_TIMER, 26, 0);
-        let hook = if smoke || std::env::args().any(|a| a == "--no-shortcuts") {
+        if !files_only {
+            SetTimer(owner, 26, 3000, None);
+            PostMessageW(owner, WM_TIMER, 26, 0);
+        }
+        let hook = if files_only || smoke || std::env::args().any(|a| a == "--no-shortcuts") {
             None
         } else {
             keys::start(owner)
@@ -1942,14 +2051,22 @@ fn main() {
         if standalone && !smoke {
             notifications::init(owner);
         }
-        refresh_pins();
-        dock::tick();
-        if standalone && !smoke && std::env::args().nth(2).as_deref() == Some("--logon") {
-            inventory::logon();
+        if !files_only {
+            refresh_pins();
+            dock::tick();
+            if standalone && !smoke && std::env::args().nth(2).as_deref() == Some("--logon") {
+                inventory::logon();
+            }
+            SetTimer(state(|s| s.win[DOCK]), 24, 450, None);
         }
-        SetTimer(state(|s| s.win[DOCK]), 24, 450, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.message == WM_NCLBUTTONDOWN
+                && state(|s| msg.hwnd == s.win[FILES] || msg.hwnd == s.win[MANAGER])
+                && resize::native(msg.hwnd, msg.wParam as u32, msg.lParam)
+            {
+                continue;
+            }
             if resize::handle_input(&msg) {
                 continue;
             }

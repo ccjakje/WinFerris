@@ -532,6 +532,16 @@ fn rate(v: Option<f64>, unit: &str) -> String {
     })
     .unwrap_or("—".into())
 }
+pub const PROCESS_COLUMNS: [(&str, i32, Option<usize>); 8] = [
+    ("Name", 405, Some(0)),
+    ("Status", 115, None),
+    ("CPU", 70, Some(2)),
+    ("Disk", 70, Some(5)),
+    ("Memory", 70, Some(3)),
+    ("Network", 70, Some(6)),
+    ("GPU", 70, Some(7)),
+    ("GPU engine", 130, None),
+];
 pub fn render(c: &mut Canvas, m: &Manager) {
     use Action::*;
     let (w, h) = (c.w, c.h);
@@ -671,38 +681,10 @@ pub fn render(c: &mut Canvas, m: &Manager) {
     }
     c.fill(R(w - 280, 51, 1, 31), RULE, 0);
     let width = w - side;
-    let main = m.page == 0;
-    let cols: Vec<(&str, i32, Option<usize>)> = if main {
-        vec![
-            ("Name", 405, Some(0)),
-            ("Status", 115, None),
-            ("CPU", 70, Some(2)),
-            ("Disk", 70, Some(5)),
-            ("Memory", 70, Some(3)),
-            ("Network", 70, Some(6)),
-            ("GPU", 70, Some(7)),
-            ("GPU engine", 130, None),
-        ]
-    } else if m.page == 2 {
-        vec![
-            ("Name", 445, None),
-            ("PID", 115, None),
-            ("Peak memory", 220, None),
-            ("CPU time", 220, None),
-        ]
-    } else {
-        vec![
-            ("Name", 406, Some(0)),
-            ("PID", 96, Some(1)),
-            ("CPU", 106, Some(2)),
-            ("Memory", 126, Some(3)),
-            ("Threads", 104, Some(4)),
-            ("CPU time", 162, None),
-        ]
-    };
+    let cols = &PROCESS_COLUMNS;
     let mut boundaries = vec![side];
     let mut sum = 0;
-    for (_, frac, _) in &cols {
+    for (_, frac, _) in cols {
         sum += frac;
         boundaries.push(side + sum * width / 1000);
     }
@@ -751,7 +733,7 @@ pub fn render(c: &mut Canvas, m: &Manager) {
         if i == 0 {
             r.0 += 10
         }
-        if i < 2 || main && i == end - 1 {
+        if i < 2 || i == end - 1 {
             c.text(r, name, 12, WHITE, false)
         } else {
             c.right(r, name, 12, WHITE)
@@ -779,7 +761,7 @@ pub fn render(c: &mut Canvas, m: &Manager) {
             c.fill(rect, 0x31383e, 1)
         }
         c.hit(rect, SelectProcess(row.pid, row.start));
-        let x = side + if main { 37 } else { 17 };
+        let x = side + 37;
         c.icon(x, y + 6, 16, &row.path);
         c.text(
             R(x + 22, y, boundaries[1] - x - 28, 28),
