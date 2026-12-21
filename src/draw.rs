@@ -318,6 +318,9 @@ impl Canvas<'_> {
         }
     }
     pub fn chart(&self, r: R, data: &[Option<f64>], col: u32) {
+        self.series(r, data, col, true)
+    }
+    pub fn series(&self, r: R, data: &[Option<f64>], col: u32, filled: bool) {
         use windows_numerics::Vector2;
         if r.2 <= 0 || r.3 <= 0 {
             return;
@@ -361,7 +364,9 @@ impl Canvas<'_> {
                 return;
             }
             g.brush.SetColor(&color(col, 0.64));
-            t.FillGeometry(&path, &g.brush, None);
+            if filled {
+                t.FillGeometry(&path, &g.brush, None);
+            }
             g.brush.SetColor(&color(col, 0.95));
             for pair in points.windows(2) {
                 t.DrawLine(
@@ -605,7 +610,7 @@ pub fn prepare_drag(k: usize, w: i32, h: i32, s: &mut State) -> bool {
         if s.manager.page != 0 || w < 800 {
             return false;
         }
-        Some(if s.manager.collapsed || w < 950 {
+        Some(if s.manager.collapsed || w < 920 {
             49
         } else {
             242
@@ -628,8 +633,8 @@ pub fn prepare_drag(k: usize, w: i32, h: i32, s: &mut State) -> bool {
         }) {
             *cache = None;
             let width = if k == MANAGER {
-                let max = if !s.manager.collapsed && w < 950 {
-                    949
+                let max = if !s.manager.collapsed && w < 920 {
+                    919
                 } else {
                     i32::MAX
                 };
@@ -713,7 +718,7 @@ unsafe fn render(
             let progress = s.motion[k].map_or(1., |t| {
                 1. - (1. - (t.elapsed().as_secs_f32() / 0.145).min(1.)).powi(3)
             });
-            let opacity = if !s.glass[k] {
+            let opacity = if snapshot || !s.glass[k] {
                 1.
             } else {
                 s.bar.alpha() as f32 / 100.

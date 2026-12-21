@@ -6,6 +6,10 @@ use windows_sys::Win32::System::{
 };
 #[derive(Default)]
 pub struct Frame {
+    pub gpu_load: HashMap<String, f64>,
+    pub dedicated: Option<f64>,
+    pub shared: Option<f64>,
+    pub latency: Option<f64>,
     pub speed: Option<f64>,
     pub sent: Option<f64>,
     pub received: Option<f64>,
@@ -72,7 +76,7 @@ fn values(h: PDH_HCOUNTER) -> Option<Vec<(String, f64)>> {
 }
 impl Frame {
     fn collect_gpu(&mut self, values: Vec<(String, f64)>, adapters: &mut Vec<String>) {
-        let mut engines = HashMap::<String, f64>::new();
+        let mut engines = HashMap::<String, (String, f64)>::new();
 
         for (name, load) in values {
             let Some((pid, engine)) = name
@@ -95,19 +99,39 @@ impl Frame {
                 .iter()
                 .position(|v| v == adapter)
                 .unwrap_or_default();
-            *engines.entry(key.into()).or_default() += load;
+            engines
+                .entry(key.into())
+                .or_insert_with(|| (kind.to_owned(), 0.))
+                .1 += load;
             if load > 0.001 && self.engines.get(&pid).is_none_or(|a| load > a.0) {
                 self.engines
                     .insert(pid, (load.min(100.), format!("GPU {id} - {kind}")));
             }
         }
-        self.gpu = engines.into_values().reduce(f64::max).map(|v| v.min(100.));
+        self.gpu = engines
+            .values()
+            .map(|(_, v)| *v)
+            .reduce(f64::max)
+            .map(|v| v.min(100.));
+        let mut entries: Vec<_> = engines.into_iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (key, (kind, value)) in entries {
+            if key.starts_with(&adapters[0]) {
+                let mut label = kind.clone();
+                let mut i = 0;
+                while self.gpu_load.contains_key(&label) {
+                    i += 1;
+                    label = format!("{kind} {i}");
+                }
+                self.gpu_load.insert(label, value.min(100.));
+            }
+        }
     }
 }
 pub struct Sampler {
     adapters: Vec<String>,
     q: PDH_HQUERY,
-    handles: [PDH_HCOUNTER; 10],
+    handles: [PDH_HCOUNTER; 13],
     trace: Option<Trace>,
     last: Instant,
 }
@@ -127,6 +151,9 @@ impl Sampler {
                 r"\Network Interface(*)\Bytes Received/sec",
                 r"\PhysicalDisk(*)\Disk Read Bytes/sec",
                 r"\PhysicalDisk(*)\Disk Write Bytes/sec",
+                r"\GPU Adapter Memory(*)\Dedicated Usage",
+                r"\GPU Adapter Memory(*)\Shared Usage",
+                r"\PhysicalDisk(*)\Avg. Disk sec/Transfer",
             ]
             .map(|p| counter(q, p));
             if !q.is_null() {
@@ -163,6 +190,9 @@ impl Sampler {
                 received,
                 read,
                 write,
+                dedicated,
+                shared,
+                latency,
             ] = self.handles;
             let mut value = PDH_FMT_COUNTERVALUE::default();
             if !speed.is_null()
@@ -196,10 +226,25 @@ impl Sampler {
                     .map(|(_, x)| (100. - x).clamp(0., 100.))
                     .reduce(f64::max);
             }
+            let memory = |counter| {
+                values(counter)?
+                    .into_iter()
+                    .find(|(k, _)| {
+                        self.adapters
+                            .first()
+                            .is_some_and(|id| k.trim_start_matches("luid_") == id)
+                    })
+                    .map(|(_, v)| v / 1073741824.)
+            };
+            f.dedicated = memory(dedicated);
+            f.shared = memory(shared);
+            f.latency = values(latency)
+                .and_then(|v| v.into_iter().find(|(k, _)| k == &f.disk_name))
+                .map(|(_, v)| v * 1000.);
             let throughput = |counter| {
                 values(counter)?
                     .into_iter()
-                    .find(|(k, _)| k == "_Total")
+                    .find(|(k, _)| k == &f.disk_name)
                     .map(|(_, x)| x / 1e6)
             };
             f.disk_mb = throughput(rate);
@@ -564,6 +609,10 @@ mod tests {
         let mut s = Sampler::start();
         std::thread::sleep(std::time::Duration::from_millis(1200));
         let f = s.sample();
+        println!(
+            "GPU {:?} memory {:?}/{:?} latency {:?}",
+            f.gpu_load, f.dedicated, f.shared, f.latency
+        );
         println!(
             "GPU {:?} disk {:?} throughput {:?} network {:?} Mbps {:?} per-PID ETW {} Read {:?} Write {:?}",
             f.gpu,

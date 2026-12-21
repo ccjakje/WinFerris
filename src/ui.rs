@@ -36,6 +36,7 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
                 );
             }
         }
+        MENU if !s.manager.commands.is_empty() => s.manager.draw_context(c),
         MENU if s.desk_menu => {
             for (y, g, t, a) in [
                 (

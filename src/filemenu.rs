@@ -749,7 +749,7 @@ pub fn navigate(key: u16) {
                 || {
                     hits.iter()
                         .position(|(r, _)| r.1 >= 48)
-                        .filter(|_| !child)
+                        .filter(|_| !child && s.file_menu.is_some())
                         .unwrap_or(0)
                 },
                 |i| (i + 1) % hits.len(),
@@ -764,7 +764,7 @@ pub fn navigate(key: u16) {
     if key == VK_RETURN {
         if let Some(a) = selected {
             action(k, a, 0);
-        } else if !child {
+        } else if !child && state(|s| s.file_menu.is_some()) {
             action(k, Action::Open(state(|s| s.selected.clone())), 0);
         }
     } else {

@@ -1,11 +1,15 @@
+pub mod context;
 use super::*;
+mod hardware;
 mod views;
 use std::collections::{HashMap, VecDeque};
 use windows_sys::Win32::System::{Diagnostics::ToolHelp::*, ProcessStatus::*, Threading::*};
 #[derive(Default)]
 pub struct Manager {
+    pub commands: Vec<(&'static str, &'static str, Action)>,
     pub page: usize,
     pub resource: usize,
+    pub engine_slots: [Option<String>; 4],
     pub expanded: Option<u32>,
     pub pick: String,
     items: Vec<inventory::Item>,
@@ -18,7 +22,9 @@ pub struct Manager {
     times: Option<(u64, u64)>,
     cpu: Option<f64>,
     ram: u32,
-    history: VecDeque<[Option<f64>; 6]>,
+    history: VecDeque<[Option<f64>; 12]>,
+    engine_history: VecDeque<HashMap<String, f64>>,
+    hw: hardware::Info,
     sampler: Option<metrics::Sampler>,
     frame: metrics::Frame,
     pub remote: Option<metrics::Channel>,
@@ -107,6 +113,9 @@ impl Manager {
             .sampler
             .get_or_insert_with(metrics::Sampler::start)
             .sample();
+        if self.page == 1 {
+            self.hw.refresh(&self.frame);
+        }
         if let Some(remote) = &self.remote {
             self.frame.traffic = remote.read();
         }
@@ -150,7 +159,17 @@ impl Manager {
                     self.frame.network,
                     self.frame.gpu,
                     self.frame.mbps,
+                    self.frame.read_mb,
+                    self.frame.write_mb,
+                    self.frame.sent,
+                    self.frame.received,
+                    self.frame.dedicated,
+                    self.frame.shared,
                 ]);
+                self.engine_history.push_back(self.frame.gpu_load.clone());
+                if self.engine_history.len() > 60 {
+                    self.engine_history.pop_front();
+                }
                 if self.history.len() > 60 {
                     self.history.pop_front();
                 }
@@ -370,74 +389,67 @@ impl Manager {
 fn capacity(h: i32) -> usize {
     ((h - 155).max(0) / 28) as usize
 }
-pub fn close_window(owner: HWND) {
+fn terminate(pid: u32, start: u64) -> Result<(), String> {
+    if pid <= 4 || pid == std::process::id() || start == 0 {
+        return Err("This process is protected.".into());
+    }
     unsafe {
-        let Some((name, pid, start)) = state(|s| s.manager.choice()) else {
-            return;
-        };
-        let title = wide("WinRust Task Manager");
-        let mut search = (pid, null_mut::<std::ffi::c_void>());
-        unsafe extern "system" fn find(h: HWND, l: LPARAM) -> i32 {
-            unsafe {
-                let pair = &mut *(l as *mut (u32, HWND));
-                let mut id = 0;
-                GetWindowThreadProcessId(h, &mut id);
-                if id == pair.0
-                    && IsWindowVisible(h) != 0
-                    && GetWindow(h, GW_OWNER).is_null()
-                    && GetWindowTextLengthW(h) > 0
-                {
-                    pair.1 = h;
-                    return 0;
-                }
-                1
-            }
-        }
-        EnumWindows(Some(find), (&raw mut search) as isize);
-        let window = search.1;
-        if window.is_null() {
-            MessageBoxW(
-                owner,
-                wide("No visible application window for this process.").as_ptr(),
-                title.as_ptr(),
-                MB_OK,
-            );
-            return;
-        }
-        let mut caption = [0u16; 256];
-        let n = GetWindowTextW(window, caption.as_mut_ptr(), 256);
-        let question = format!(
-            "Ask {name} (PID {pid}) to close this window?\n\n{}",
-            String::from_utf16_lossy(&caption[..n as usize])
+        let h = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+            0,
+            pid,
         );
+        if h.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let mut critical = 0;
+        let result = if times(h).is_none_or(|t| t.0 != start) {
+            Err("The selected process has exited or changed.".into())
+        } else if IsProcessCritical(h, &mut critical) == 0 || critical != 0 {
+            Err("Cannot safely terminate a critical or protected process.".into())
+        } else if TerminateProcess(h, 1) == 0 {
+            Err(std::io::Error::last_os_error().to_string())
+        } else {
+            Ok(())
+        };
+        CloseHandle(h);
+        result
+    }
+}
+pub fn end_task(owner: HWND) {
+    let Some((name, pid, start)) = state(|s| s.manager.choice()) else {
+        return;
+    };
+    let text = format!("End {name} (PID {pid})?\n\nUnsaved data will be lost.");
+    unsafe {
         if MessageBoxW(
             owner,
-            wide(&question).as_ptr(),
-            title.as_ptr(),
-            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
-        ) != IDYES
+            wide(&text).as_ptr(),
+            wide("WinRust Task Manager").as_ptr(),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+        ) == IDYES
         {
-            return;
-        }
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        let mut id = 0;
-        GetWindowThreadProcessId(window, &mut id);
-        let ok = !h.is_null()
-            && id == pid
-            && times(h).is_some_and(|t| t.0 == start)
-            && PostMessageW(window, WM_CLOSE, 0, 0) != 0;
-        if !h.is_null() {
-            CloseHandle(h);
-        }
-        if !ok {
-            MessageBoxW(
-                owner,
-                wide("Window unavailable or access denied.").as_ptr(),
-                title.as_ptr(),
-                MB_ICONWARNING,
-            );
+            if let Err(e) = terminate(pid, start) {
+                filemenu::error(owner, &e);
+            } else {
+                state(|s| s.manager.selected = None);
+            }
         }
     }
+}
+#[test]
+fn terminate_windowless_child() {
+    use std::os::windows::{io::AsRawHandle, process::CommandExt};
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "idle_child"])
+        .creation_flags(0x08000000)
+        .spawn()
+        .unwrap();
+    let start = times(child.as_raw_handle()).unwrap().0;
+    assert!(terminate(child.id(), start + 1).is_err());
+    assert!(child.try_wait().unwrap().is_none());
+    terminate(child.id(), start).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(1));
 }
 enum Line<'a> {
     Heading(String),
@@ -545,7 +557,7 @@ pub const PROCESS_COLUMNS: [(&str, i32, Option<usize>); 8] = [
 pub fn render(c: &mut Canvas, m: &Manager) {
     use Action::*;
     let (w, h) = (c.w, c.h);
-    let side = if m.collapsed || w < 950 { 49 } else { 242 };
+    let side = if m.collapsed || w < 920 { 49 } else { 242 };
     c.fill(R(side, 41, w - side, h - 41), 0x19191b, 9);
     c.icon(19, 13, 16, &executable());
     c.text(R(56, 0, 133, 41), "Task Manager", 12, WHITE, false);

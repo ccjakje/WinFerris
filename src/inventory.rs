@@ -4,15 +4,16 @@ use windows_sys::Win32::{
     Security::*,
     System::{Registry::*, Services::*, Threading::*},
 };
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Item {
+    pub approval: Option<(String, bool)>,
     pub columns: Vec<String>,
     pub path: String,
 }
 fn string(s: &[u16]) -> String {
     String::from_utf16_lossy(&s[..s.iter().position(|v| *v == 0).unwrap_or(s.len())])
 }
-unsafe fn from_ptr(p: *const u16) -> String {
+pub(crate) unsafe fn from_ptr(p: *const u16) -> String {
     unsafe {
         if p.is_null() {
             return String::new();
@@ -277,6 +278,7 @@ pub fn services() -> Vec<Item> {
                     .and_then(|(_, v)| v.split_whitespace().next())
                     .unwrap_or("");
                 rows.push(Item {
+                    approval: None,
                     columns: vec![
                         name,
                         if pid == 0 {
@@ -319,6 +321,7 @@ fn startup_entries(mut collect: impl FnMut(&str, &str, bool)) -> Vec<Item> {
                 }
                 let publisher = version(&path).1;
                 rows.push(Item {
+                    approval: Some((approval, root == HKEY_LOCAL_MACHINE)),
                     columns: vec![
                         name,
                         publisher,
@@ -591,5 +594,99 @@ fn logon_commands() {
         r"C:\Stuff\App.lnk",
     ] {
         assert!(!startup_target(path, false));
+    }
+}
+
+impl Item {
+    pub fn key(&self) -> String {
+        match &self.approval {
+            Some((group, machine)) => format!("{machine}:{group}:{}", self.columns[0]),
+            None => self.columns[0].clone(),
+        }
+    }
+    pub fn set_enabled(&self, enable: bool) -> Result<(), String> {
+        let (key, machine) = self.approval.as_ref().ok_or("Not a startup item")?;
+        let name = &self.columns[0];
+        let machine_off =
+            *machine && number(HKEY_LOCAL_MACHINE, key, name).is_some_and(|v| v & 1 != 0);
+        if machine_off && enable {
+            return Err(
+                "This entry is disabled for all users. An administrator must enable it in Windows."
+                    .into(),
+            );
+        }
+        if *machine
+            && startup().iter().any(|r| {
+                r.approval.as_ref().is_some_and(|(k, m)| !m && k == key)
+                    && r.columns[0].eq_ignore_ascii_case(name)
+            })
+        {
+            return Err(
+                "A user entry has the same name. Change it in Windows Startup settings.".into(),
+            );
+        }
+        write_approval(key, name, enable)
+    }
+}
+fn write_approval(key: &str, name: &str, enable: bool) -> Result<(), String> {
+    let mut data = [0u8; 12];
+    data[0] = if enable { 2 } else { 3 };
+    unsafe {
+        if !enable {
+            let mut time = FILETIME::default();
+            GetSystemTimeAsFileTime(&mut time);
+            data[4..8].copy_from_slice(&time.dwLowDateTime.to_le_bytes());
+            data[8..].copy_from_slice(&time.dwHighDateTime.to_le_bytes());
+        }
+        let status = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            wide(key).as_ptr(),
+            wide(name).as_ptr(),
+            REG_BINARY,
+            data.as_ptr().cast(),
+            12,
+        );
+        if status != 0 {
+            return Err(std::io::Error::from_raw_os_error(status as i32).to_string());
+        }
+    }
+    Ok(())
+}
+#[test]
+#[ignore = "writes an isolated temporary HKCU test value"]
+fn approval_roundtrip() {
+    let key = format!(r"Software\WinRustTestStartupApproved{}", std::process::id());
+    assert!(number(HKEY_CURRENT_USER, &key, "test").is_none());
+    for enable in [false, true] {
+        write_approval(&key, "test", enable).unwrap();
+        assert_eq!(
+            number(HKEY_CURRENT_USER, &key, "test"),
+            Some(if enable { 2 } else { 3 })
+        );
+    }
+    unsafe {
+        assert_eq!(RegDeleteKeyW(HKEY_CURRENT_USER, wide(&key).as_ptr()), 0);
+    }
+}
+
+pub fn driver() -> (String, String) {
+    unsafe {
+        let mut d = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        if EnumDisplayDevicesW(null(), 0, &mut d, 0) != 0 {
+            let k = string(&d.DeviceKey);
+            if let Some(key) = k
+                .get(18..)
+                .filter(|_| k.to_ascii_lowercase().starts_with("\\registry\\machine\\"))
+            {
+                return (
+                    reg(HKEY_LOCAL_MACHINE, key, "DriverVersion"),
+                    reg(HKEY_LOCAL_MACHINE, key, "DriverDate"),
+                );
+            }
+        }
+        Default::default()
     }
 }

@@ -2,7 +2,7 @@
 
 A Windows 11 companion shell by [ccjakje](https://github.com/ccjakje), written in Rust with Win32, Direct2D and DirectWrite.
 
-**0.9.0 · experimental** &nbsp; [Build](#build) · [Controls](#controls) · [Windows pins](#windows-pins) · [Task Manager](#task-manager) · [Contributing](CONTRIBUTING.md)
+**0.10.0 · experimental** &nbsp; [Build](#build) · [Controls](#controls) · [Windows pins](#windows-pins) · [Task Manager](#task-manager) · [Contributing](CONTRIBUTING.md)
 
 Run WinRust alongside Explorer by default. An optional per-user installer supports an experimental sign-in shell. Keep a working copy of Setup and try companion mode first.
 
@@ -38,7 +38,7 @@ Run it as a standard user. To exit, right-click empty taskbar space or the clock
 | Files | Click once to select a drive, folder or file. Double-click or press Enter to open. Sidebar links open immediately. Type to filter. Backspace goes back with an empty filter. F5 reloads. |
 | Context menu | Right-click an item for file-specific actions and registered extensions. Open folders in another WinRust window, choose a file handler in **Open with**, or create a sibling ZIP with Windows tar. Use Ctrl+C to copy and Ctrl+Shift+C to copy the path. **Show more options** keeps the original Shell menu, including Git and classic submenus. Shift+F10 opens the extended menu. F2 renames the selected item. Commands available only inside Explorer may be absent. |
 | Clock | Click the time for notifications. Click network or sound for quick settings, volume and media keys. Connectivity and display links open Windows Settings. |
-| Windows | Drag any edge or corner to resize Files or Task Manager. Windows handles pointer sizing with a capture fallback. Files and the Processes table reuse unscaled previews during a drag and refit text on release. Other Task Manager views reflow live. Green minimizes, yellow expands or restores, red hides. Reopen Files from the dock menu. |
+| Windows | Drag any edge or corner to resize Files or Task Manager. Windows handles pointer sizing with a capture fallback. During native sizing blur pauses to avoid compositor stalls and returns on release. Files and the Processes table reuse unscaled previews during a drag and refit text on release. Other Task Manager views reflow live. Green minimizes, yellow expands or restores, red hides. Reopen Files from the dock menu. |
 
 ## Taskbar and appearance
 
@@ -66,13 +66,14 @@ WinRust reads the current user's layout at launch. It checks for shortcut and St
 
 ## Task Manager
 
-Right-click empty taskbar space or the clock and select Task Manager. Type a process name or PID to filter and use F5 to refresh. Grouping by windows and executable paths is approximate. End task asks one visible window to close after confirmation.
+Right-click empty taskbar space or the clock and select Task Manager. Type a process name or PID to filter and use F5 to refresh. Grouping by windows and executable paths is approximate. **End task** or Delete terminates the selected process after confirmation, including windowless processes. Unsaved data can be lost. WinRust checks the process creation time and refuses critical processes, Explorer and itself. Right-click a row for available actions, including Go to details, Efficiency mode, file location and properties.
 
-- Performance shows the last 60 samples. Select a thumbnail to change the graph. CPU frequency is estimated from base frequency and a performance counter. Memory per process is the working set. GPU usage is the busiest engine. GPU numbering follows local counter discovery order. Disk shows busiest physical disk activity plus total read and write speeds. Network charts combined throughput on an adaptive scale and shows busiest interface utilization. Virtual adapters may count the same traffic more than once.
+- Performance shows the last 60 samples. Select a thumbnail to change the graph. CPU frequency is estimated from base frequency and a performance counter. Memory per process is the working set. GPU usage is the busiest engine. GPU numbering follows local counter discovery order. Disk shows activity, latency and read/write speeds for the busiest physical disk. Network charts combined throughput on an adaptive scale and shows busiest interface utilization. Virtual adapters may count the same traffic more than once.
 - For per-process disk and network data, choose **Enable per-process disk and network monitoring** in Task Manager settings. If Windows requests administrator approval, it applies to a separate copy of the executable in monitoring mode. The UI remains unelevated. This real-time ETW helper counts disk bytes by issuing thread and TCP/UDP bytes by PID. No packet contents, file names or addresses are stored. Short-lived threads or buffered events can lead to missing or delayed samples. Dashes indicate missing data. Closing Task Manager stops the helper. No permanent service is installed.
 - Efficiency mode asks for confirmation, then changes EcoQoS and priority on the selected process. Toggle it again to restore the previous policy in the same WinRust session. Changes can outlast WinRust. Protected processes, system processes, Explorer and WinRust itself are excluded.
 - App history is temporary and measures CPU and available network data for observed foreground apps. Delete usage history clears only WinRust counters. Notifications and startup impact are unavailable.
-- Users lists interactive sessions. Click a session to expand. Details shows available process metadata. Startup apps reads Run entries and startup folders, so some packaged apps may be missing. Services reads the Service Control Manager. Use Startup settings or Open Services to make changes.
+- Users lists interactive sessions. Click a session to expand. Details shows available process metadata. Startup apps reads Run entries and startup folders. Enable and Disable change the current user's StartupApproved flags without removing shortcuts or commands. Machine restrictions and packaged tasks can require Windows Startup settings. Services reads the Service Control Manager. Choose Open Services for service management.
+- Performance shows memory composition, disk transfers, network addresses and GPU engine and memory charts. Select an engine label to change the chart. Hardware data depends on firmware and driver support. GPU hardware data uses the first DXGI adapter, which may differ from the first performance counter adapter on multi-GPU systems.
 - Settings can pause sampling and open the system Task Manager.
 
 ## Experimental desktop

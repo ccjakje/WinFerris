@@ -76,8 +76,21 @@ pub fn native(h: HWND, edge: u32, l: LPARAM) -> bool {
         }
         ENTERED.set(false);
         NATIVE.set(Some(h));
+        let k = GetWindowLongPtrW(h, GWLP_USERDATA) as usize;
+        let glass = state(|s| std::mem::take(&mut s.glass[k]));
+        if glass {
+            // Live blur stalls DWM presentation even when the HWND already follows the cursor.
+            set_blur(h, false);
+            redraw(h);
+            UpdateWindow(h);
+        }
         DefWindowProcW(h, WM_SYSCOMMAND, (SC_SIZE + 1 + edge - HTLEFT) as usize, l);
         NATIVE.set(None);
+        if glass {
+            let restored = setup_window(h, k);
+            state(|s| s.glass[k] = restored);
+            redraw(h);
+        }
         if ENTERED.get() {
             draw::drop_drag_surface();
             redraw(h);

@@ -100,6 +100,14 @@ enum Action {
     RunTask,
     Setup,
     CloseApp,
+    Startup(bool),
+    TaskDetails(u32, u64),
+    TaskPath(String),
+    TaskProps(String),
+    TaskCopy(String),
+    TaskRefresh,
+    EngineMenu(usize),
+    EngineChoice(usize, String),
     Desktop,
     DeskRefresh,
     DeskSort,
@@ -420,7 +428,10 @@ fn popup(k: usize) {
             r.2 = 550;
         }
         if k == MENU {
-            if state(|s| s.desk_menu) {
+            if let Some(height) = state(|s| s.manager.context_height()) {
+                r.2 = 265;
+                r.3 = height;
+            } else if state(|s| s.desk_menu) {
                 r.3 = 235;
                 r.2 = 310;
             } else if let Some(height) =
@@ -445,7 +456,8 @@ fn popup(k: usize) {
             let a = screen;
             r.3 = r.3.min(a.bottom - a.top);
             r.2 = r.2.min(a.right - a.left);
-            let dock_menu = state(|s| s.selected.is_empty() && !s.desk_menu);
+            let dock_menu =
+                state(|s| s.selected.is_empty() && !s.desk_menu && s.manager.commands.is_empty());
             if dock_menu {
                 if state(|s| dock::is_history(&s.bar.menu)) {
                     r.3 = r.3.min((layout_on(a)[DOCK].1 - a.top - 24).clamp(120, 620));
@@ -468,6 +480,11 @@ fn action(k: usize, a: Action, x: i32) {
     unsafe {
         use Action::*;
         let wins = state(|s| s.win);
+        if k == MENU && state(|s| !s.manager.commands.is_empty()) {
+            ShowWindow(wins[MENU], SW_HIDE);
+            action(MANAGER, a, x);
+            return;
+        }
         let h = wins[if k == MANAGER { MANAGER } else { FILES }];
         if matches!(a, OpenWith) {
             filemenu::submenu(true);
@@ -542,7 +559,20 @@ fn action(k: usize, a: Action, x: i32) {
                 }
             }
             Pause => state(|s| s.manager.paused = !s.manager.paused),
-            CloseApp => manager::close_window(h),
+            Startup(enabled) => manager::context::set_startup(h, enabled),
+            TaskDetails(pid, t) => state(|s| s.manager.details(pid, t)),
+            EngineMenu(i) => manager::context::show(Some(EngineMenu(i))),
+            EngineChoice(i, name) => state(|s| s.manager.engine_slots[i] = Some(name)),
+            TaskRefresh => state(|s| s.manager.update()),
+            TaskPath(p) => {
+                state(|s| s.selected = p);
+                action(FILES, Reveal, 0);
+            }
+            TaskCopy(p) => copy_path(h, &p),
+            TaskProps(p) => {
+                SHObjectProperties(h, SHOP_FILEPATH as u32, wide(&p).as_ptr(), null());
+            }
+            CloseApp => manager::end_task(h),
             Quit => PostQuitMessage(0),
             Hide if k == FILES && state(|s| s.files_only) => PostQuitMessage(0),
             Hide => {
@@ -891,6 +921,7 @@ fn input(k: usize, msg: &MSG) {
                 });
                 popup(MENU)
             }
+            WM_RBUTTONUP if k == MANAGER => manager::context::show(hit()),
             WM_RBUTTONUP if k == FILES => {
                 let path = match hit() {
                     Some(Action::Open(p)) => p,
@@ -1020,6 +1051,9 @@ fn input(k: usize, msg: &MSG) {
                 action(k, Action::Props, x)
             }
             WM_KEYDOWN => match msg.wParam as u16 {
+                VK_DELETE if k == MANAGER && state(|s| matches!(s.manager.page, 0 | 5)) => {
+                    action(k, Action::CloseApp, x)
+                }
                 VK_F2 if k == MENU && state(|s| s.file_menu.is_some()) => {
                     ShowWindow(h, SW_HIDE);
                     begin_rename(state(|s| s.win[FILES]));
@@ -1042,7 +1076,10 @@ fn input(k: usize, msg: &MSG) {
                 {
                     dock::change_alpha(if msg.wParam as u16 == VK_LEFT { -1 } else { 1 })
                 }
-                VK_UP | VK_DOWN | VK_RETURN if k == MENU && state(|s| s.file_menu.is_some()) => {
+                VK_UP | VK_DOWN | VK_RETURN
+                    if k == MENU
+                        && state(|s| s.file_menu.is_some() || !s.manager.commands.is_empty()) =>
+                {
                     filemenu::navigate(msg.wParam as u16)
                 }
                 VK_RETURN if k == MENU && state(|s| !s.selected.is_empty()) => {
@@ -1380,9 +1417,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_SHOWWINDOW if k == MENU && w == 0 => {
                 filemenu::submenu(false);
                 let old = STATE.with(|slot| {
-                    slot.try_borrow_mut()
-                        .ok()
-                        .and_then(|mut s| s.file_menu.take())
+                    slot.try_borrow_mut().ok().and_then(|mut s| {
+                        s.manager.commands.clear();
+                        s.file_menu.take()
+                    })
                 });
                 drop(old);
                 DefWindowProcW(h, m, w, l)
@@ -1631,7 +1669,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
 }
 // This optional composition API is available on some Windows builds only.
 // Resolve dynamically so the documented system backdrop remains a fallback.
-unsafe fn enable_blur(h: HWND) -> bool {
+unsafe fn set_blur(h: HWND, enabled: bool) -> bool {
     unsafe {
         #[repr(C)]
         struct Accent {
@@ -1653,7 +1691,7 @@ unsafe fn enable_blur(h: HWND) -> bool {
         };
         let apply: unsafe extern "system" fn(HWND, *mut Data) -> i32 = std::mem::transmute(proc);
         let mut policy = Accent {
-            state: 3,
+            state: if enabled { 3 } else { 0 },
             flags: 0,
             color: 0,
             animation: 0,
@@ -1684,7 +1722,7 @@ fn setup_window(h: HWND, k: usize) -> bool {
                 cyBottomHeight: -1,
             },
         ) >= 0
-            && (enable_blur(h) || attr(DWMWA_SYSTEMBACKDROP_TYPE, 3) >= 0)
+            && (set_blur(h, true) || attr(DWMWA_SYSTEMBACKDROP_TYPE, 3) >= 0)
     }
 }
 fn area(m: HMONITOR) -> RECT {
