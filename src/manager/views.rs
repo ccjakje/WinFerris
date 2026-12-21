@@ -776,7 +776,7 @@ fn details(c: &mut Canvas, m: &super::Manager, l: i32) {
 fn history(c: &mut Canvas, m: &super::Manager, l: i32) {
     c.text(
         R(l + 16, 99, c.w - l - 40, 18),
-        &format!("Resource usage since {} in WinRust", m.started),
+        &format!("Resource usage since {} in WinFerris", m.started),
         12,
         WHITE,
         false,

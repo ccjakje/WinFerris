@@ -447,7 +447,11 @@ fn startup_target(path: &str, folder: bool) -> bool {
         .to_ascii_lowercase();
     !matches!(
         name.as_str(),
-        "winrust.exe" | "winrust-setup.exe" | "explorer.exe"
+        "winrust.exe"
+            | "winrust-setup.exe"
+            | "winferris.exe"
+            | "winferris-setup.exe"
+            | "explorer.exe"
     ) && (name.ends_with(".exe")
         || folder
             && [".lnk", ".url", ".bat", ".cmd", ".com", ".appref-ms"]
@@ -575,8 +579,8 @@ pub fn logon() {
         });
         if failed > 0 {
             let owner = FindWindowW(
-                wide("WinRust.Desktop.v1").as_ptr(),
-                wide("WinRust Dock").as_ptr(),
+                wide("WinFerris.Desktop.v1").as_ptr(),
+                wide("WinFerris Dock").as_ptr(),
             );
             if !owner.is_null() {
                 PostMessageW(owner, WM_APP + 12, failed, 0);
@@ -604,7 +608,7 @@ fn logon_commands() {
     for path in [
         r"relative.exe",
         r"\\server\app.exe",
-        r"C:\WinRust.exe",
+        r"C:\WinFerris.exe",
         r"C:\Windows\explorer.exe",
         r"C:\Stuff\App.lnk",
     ] {
@@ -685,7 +689,10 @@ fn write_approval(key: &str, name: &str, enable: bool) -> Result<(), String> {
 #[test]
 #[ignore = "writes an isolated temporary HKCU test value"]
 fn approval_roundtrip() {
-    let key = format!(r"Software\WinRustTestStartupApproved{}", std::process::id());
+    let key = format!(
+        r"Software\WinFerrisTestStartupApproved{}",
+        std::process::id()
+    );
     assert!(number(HKEY_CURRENT_USER, &key, "test").is_none());
     for enable in [false, true] {
         write_approval(&key, "test", enable).unwrap();

@@ -346,7 +346,7 @@ impl Trace {
                 | EVENT_TRACE_FLAG_NETWORK_TCPIP;
             p.FlushTimer = 1;
             p.LoggerNameOffset = size_of::<EVENT_TRACE_PROPERTIES>() as u32;
-            let mut name = wide(&format!("WinRust-Metrics-{}", std::process::id()));
+            let mut name = wide(&format!("WinFerris-Metrics-{}", std::process::id()));
             let mut session = CONTROLTRACE_HANDLE::default();
             if StartTraceW(&mut session, name.as_ptr(), p) != 0 {
                 return None;
@@ -373,7 +373,7 @@ impl Trace {
             }
             trace.worker = Some(
                 std::thread::Builder::new()
-                    .name("WinRust metrics".into())
+                    .name("WinFerris metrics".into())
                     .spawn(move || {
                         ProcessTrace(&reader, 1, null(), null());
                     })
@@ -451,7 +451,7 @@ impl Channel {
             if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return None;
             }
-            let name = wide(&format!(r"Local\WinRustMetrics-{token}"));
+            let name = wide(&format!(r"Local\WinFerrisMetrics-{token}"));
             let len = WORDS * 4;
             let mapping = if owner {
                 CreateFileMappingW(

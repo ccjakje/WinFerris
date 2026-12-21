@@ -65,7 +65,7 @@ pub fn target(path: &str) -> Option<String> {
 }
 fn config() -> std::path::PathBuf {
     Path::new(&known(&FOLDERID_LocalAppData))
-        .join("WinRust")
+        .join("WinFerris")
         .join("dock.txt")
 }
 #[derive(Default)]
@@ -90,7 +90,13 @@ pub struct Dock {
 }
 impl Dock {
     pub fn read(&mut self) {
-        if let Ok(data) = std::fs::read_to_string(config()) {
+        let mut file = config();
+        if !file.exists() {
+            file = Path::new(&known(&FOLDERID_LocalAppData))
+                .join("WinRust")
+                .join("dock.txt");
+        }
+        if let Ok(data) = std::fs::read_to_string(file) {
             for line in data.lines() {
                 match line {
                     "labels" => self.labels = true,
@@ -244,7 +250,7 @@ impl Dock {
             } else {
                 let mut pin = Pin::new(name(&exe), exe.clone());
                 if win.h == manager {
-                    pin.name = "WinRust Task Manager".into();
+                    pin.name = "WinFerris Task Manager".into();
                     pin.icon = manager::executable();
                 }
                 if win.h == files {
@@ -611,9 +617,9 @@ pub fn click(i: usize, right: bool) {
         items.push(row(
             if g.pinned { "\u{e77a}" } else { "\u{e718}" },
             if g.pinned {
-                "Unpin from WinRust"
+                "Unpin from WinFerris"
             } else {
-                "Pin to WinRust"
+                "Pin to WinFerris"
             },
             PinApp(g.exe.clone(), !g.pinned),
         ));
@@ -706,6 +712,10 @@ pub fn settings() {
                 Preference(3),
             ),
             line(),
+            row("\u{e72c}", "Refresh Windows pins", ReloadPins),
+            row("\u{e713}", "Installation & recovery", Setup),
+            row("\u{e946}", "Third-party notices", Notices),
+            line(),
             row("\u{e73e}", "Done", HidePopup),
         ]
     }));
@@ -779,7 +789,7 @@ pub fn end(w: Window, path: String) {
             MessageBoxW(
                 null_mut(),
                 wide("Access denied.").as_ptr(),
-                wide("WinRust").as_ptr(),
+                wide("WinFerris").as_ptr(),
                 MB_OK,
             );
             return;
@@ -796,7 +806,7 @@ pub fn end(w: Window, path: String) {
                     w.pid
                 ))
                 .as_ptr(),
-                wide("WinRust").as_ptr(),
+                wide("WinFerris").as_ptr(),
                 MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
             ) == IDYES
             && w.valid()
@@ -934,7 +944,7 @@ pub fn quick(start: bool) {
             row("", "Task Manager", Manager),
             line(),
             row("", "Properties", BarOptions),
-            row("", "Taskbar settings", Settings),
+            row("", "WinFerris Settings", Settings),
         ]
     };
     show(items)
@@ -944,7 +954,7 @@ pub fn options() {
     let mut items = vec![
         row("", "File Explorer", Files),
         row("", "Refresh Windows pins", ReloadPins),
-        row("", "Appearance", Settings),
+        row("", "WinFerris Settings", Settings),
         row("", "Third-party notices", Notices),
         line(),
     ];
@@ -952,7 +962,7 @@ pub fn options() {
         items.push(row("", "Manage sign-in shell", Setup));
         items.push(row("", "Explorer for this session", Quit));
     } else {
-        items.push(row("", "Exit WinRust", Quit));
+        items.push(row("", "Exit WinFerris", Quit));
     }
     show(items)
 }
@@ -974,7 +984,7 @@ pub fn power(i: usize) {
         if MessageBoxW(
             state(|s| s.win[DOCK]),
             wide(&format!("{name} now? Save your work first.")).as_ptr(),
-            wide("WinRust").as_ptr(),
+            wide("WinFerris").as_ptr(),
             MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
         ) != IDYES
         {

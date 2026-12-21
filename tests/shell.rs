@@ -30,12 +30,12 @@ fn wide(s: &str) -> Vec<u16> {
 fn standalone() {
     unsafe {
         let old = GetThreadDesktop(GetCurrentThreadId());
-        let mut name = wide(&format!("WinRustIsolated{}", std::process::id()));
+        let mut name = wide(&format!("WinFerrisIsolated{}", std::process::id()));
         let desk = CreateDesktopW(name.as_ptr(), null(), null(), 0, 0x83, null());
         assert!(!desk.is_null(), "CreateDesktop {}", GetLastError());
         assert_ne!(SetThreadDesktop(desk), 0);
         assert!(GetShellWindow().is_null());
-        let exe = env!("CARGO_BIN_EXE_winrust");
+        let exe = env!("CARGO_BIN_EXE_winferris");
         let si = STARTUPINFOW {
             cb: size_of::<STARTUPINFOW>() as u32,
             lpDesktop: name.as_mut_ptr(),
@@ -61,7 +61,7 @@ fn standalone() {
             GetLastError()
         );
         CloseHandle(info.hThread);
-        let win = |n: &str| FindWindowW(wide("WinRust.Desktop.v1").as_ptr(), wide(n).as_ptr());
+        let win = |n: &str| FindWindowW(wide("WinFerris.Desktop.v1").as_ptr(), wide(n).as_ptr());
         let wait = |n: &str| {
             for _ in 0..60 {
                 let h = win(n);
@@ -72,8 +72,8 @@ fn standalone() {
             }
             panic!("Missing {n}")
         };
-        let bar = wait("WinRust Dock");
-        wait("WinRust Desktop");
+        let bar = wait("WinFerris Dock");
+        wait("WinFerris Desktop");
         for _ in 0..20 {
             if !FindWindowW(wide("Shell_TrayWnd").as_ptr(), null()).is_null() {
                 break;
@@ -115,7 +115,7 @@ fn standalone() {
         let x = if r.right >= GetSystemMetrics(SM_CXSCREEN) - 10 {
             r.right - 214
         } else {
-            host = wait("WinRust Tray");
+            host = wait("WinFerris Tray");
             18
         };
         PostMessageW(host, WM_RBUTTONUP, 0, (((r.bottom / 2) << 16) | x) as isize);
@@ -135,7 +135,7 @@ fn standalone() {
         icon.szInfo[0] = 66;
         icon.szInfoTitle[0] = 65;
         assert_ne!(Shell_NotifyIconW(NIM_MODIFY, &icon), 0);
-        let toast = wait("WinRust Notification");
+        let toast = wait("WinFerris Notification");
         std::thread::sleep(Duration::from_millis(150));
         PostMessageW(toast, WM_LBUTTONDOWN, 0, (50 << 16) | 50);
         let mut events = vec![];
@@ -156,14 +156,15 @@ fn standalone() {
         assert_ne!(Shell_NotifyIconW(NIM_DELETE, &icon), 0);
         DestroyWindow(owner);
         PostMessageW(bar, WM_APP + 10, 0, 0);
-        wait("WinRust Start");
+        wait("WinFerris Start");
         PostMessageW(bar, WM_APP + 10, 1, 0);
-        let files = wait("WinRust");
+        let files = wait("This PC");
+        assert_ne!(SendMessageW(files, WM_GETICON, ICON_SMALL as usize, 0), 0);
         PostMessageW(bar, WM_RBUTTONUP, 0, 0);
-        let menu = wait("WinRust Menu");
+        let menu = wait("WinFerris Menu");
         std::thread::sleep(Duration::from_millis(150));
         PostMessageW(menu, WM_LBUTTONDOWN, 0, (164 << 16) | 60);
-        let manager = wait("WinRust Task Manager");
+        let manager = wait("WinFerris Task Manager");
         for window in [files, manager] {
             let mut bounds = RECT::default();
             GetWindowRect(window, &mut bounds);
@@ -195,7 +196,15 @@ fn standalone() {
                     );
                 }
             }
-            assert_eq!(GetWindowLongW(window, GWL_STYLE) as u32 & WS_THICKFRAME, 0);
+            // DWM needs the resizable style for system transitions. Neither active
+            // nor inactive windows should reserve pixels for a second caption.
+            for active in [0, 1] {
+                SendMessageW(window, WM_NCACTIVATE, active, 0);
+                let mut client = RECT::default();
+                GetClientRect(window, &mut client);
+                assert_eq!(client.right, bounds.right - bounds.left);
+                assert_eq!(client.bottom, bounds.bottom - bounds.top);
+            }
             let xy = |x: i32, y: i32| ((y << 16) | (x & 0xffff)) as isize;
             SendMessageW(
                 window,
@@ -298,7 +307,7 @@ fn standalone() {
         // Open the Windows context menu on the Downloads sidebar shortcut.
         // Cancel without invoking a verb or changing any files.
         PostMessageW(files, WM_RBUTTONUP, 0, (227 << 16) | 60);
-        let custom = wait("WinRust Menu");
+        let custom = wait("WinFerris Menu");
         let mut size = RECT::default();
         GetClientRect(custom, &mut size);
         assert_eq!(size.right, 316);
@@ -337,33 +346,60 @@ fn standalone() {
         }
         PostMessageW(files, WM_CANCELMODE, 0, 0);
         // Invoke Properties on the same folder and verify that the dialog belongs
-        // to WinRust on this private desktop, without starting an Explorer shell.
+        // to WinFerris on this private desktop, without starting an Explorer shell.
         std::thread::sleep(Duration::from_millis(100));
         PostMessageW(files, WM_SYSKEYDOWN, 13, 0);
-        let mut preview = false;
-        for _ in 0..40 {
-            let view = FindWindowW(null(), wide("WinRust Properties").as_ptr());
-            if !view.is_null() && IsWindowVisible(view) != 0 {
-                preview = true;
-                PostMessageW(view, WM_KEYDOWN, 13, 0);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
         let mut properties = false;
         for _ in 0..40 {
             let dialog = FindWindowW(wide("#32770").as_ptr(), null());
             let mut pid = 0;
             if !dialog.is_null() && IsWindowVisible(dialog) != 0 {
                 GetWindowThreadProcessId(dialog, &mut pid);
-                if pid == info.dwProcessId {
-                    println!("Properties hosted in WinRust PID {pid}");
+                if pid == info.dwProcessId
+                    && !GetPropW(dialog, wide("WinFerris.Sheet").as_ptr()).is_null()
+                {
+                    println!("Properties hosted in WinFerris PID {pid}");
+                    let tab =
+                        FindWindowExW(dialog, null_mut(), wide("SysTabControl32").as_ptr(), null());
+                    assert!(!tab.is_null());
+                    use windows_sys::Win32::UI::Controls::{
+                        TCM_GETCURSEL, TCM_GETITEMCOUNT, TCM_SETCURFOCUS,
+                    };
+                    let count = SendMessageW(tab, TCM_GETITEMCOUNT, 0, 0);
+                    assert!(count >= 2);
+                    for i in 0..count {
+                        SendMessageW(tab, TCM_SETCURFOCUS, i as usize, 0);
+                        std::thread::sleep(Duration::from_millis(95));
+                        assert_eq!(SendMessageW(tab, TCM_GETCURSEL, 0, 0), i);
+                    }
+                    println!("Switched {count} native tabs");
                     properties = true;
                     PostMessageW(dialog, WM_CLOSE, 0, 0);
                     break;
                 }
             }
             std::thread::sleep(Duration::from_millis(35));
+        }
+        let mut title = [0u16; 260];
+        for (msg, w, l, home) in [
+            (WM_LBUTTONDOWN, 0, (227 << 16) | 60, false),
+            (WM_XBUTTONDOWN, (XBUTTON1 as usize) << 16, 0, true),
+            (WM_XBUTTONDOWN, (XBUTTON2 as usize) << 16, 0, false),
+        ] {
+            PostMessageW(files, msg, w, l);
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(25));
+                let n = GetWindowTextW(files, title.as_mut_ptr(), 260) as usize;
+                if n > 0 && (String::from_utf16_lossy(&title[..n]) == "This PC") == home {
+                    break;
+                }
+            }
+            let n = GetWindowTextW(files, title.as_mut_ptr(), 260) as usize;
+            assert!(n > 0);
+            let name = String::from_utf16_lossy(&title[..n]);
+            assert_eq!(name == "This PC", home, "Folder title {name}");
+            assert_ne!(SendMessageW(files, WM_GETICON, ICON_SMALL as usize, 0), 0);
+            println!("Folder {name}");
         }
         PostMessageW(bar, WM_CLOSE, 0, 0);
         assert_eq!(WaitForSingleObject(info.hProcess, 10000), WAIT_OBJECT_0);
@@ -373,7 +409,6 @@ fn standalone() {
         CloseHandle(info.hProcess);
         assert_ne!(SetThreadDesktop(old), 0);
         CloseDesktop(desk);
-        assert!(preview, "Missing acrylic properties view");
         assert!(properties, "Missing in-process Properties dialog");
         assert!(native, "Windows folder context menu did not appear");
     }

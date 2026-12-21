@@ -5,9 +5,9 @@
  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
  IgnorableNamespaces="uap uap3 uap10 rescap">
- <Identity Name="ccjakje.WinRust" Publisher="CN=ccjakje" Version="0.12.0.0" ProcessorArchitecture="x64"/>
+ <Identity Name="ccjakje.WinFerris" Publisher="CN=ccjakje" Version="0.13.0.0" ProcessorArchitecture="x64"/>
  <Properties>
-  <DisplayName>WinRust</DisplayName>
+  <DisplayName>WinFerris</DisplayName>
   <PublisherDisplayName>ccjakje</PublisherDisplayName>
   <Logo>Assets\StoreLogo.png</Logo>
   <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
@@ -15,8 +15,8 @@
  <Resources><Resource Language="en-us"/></Resources>
  <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0"/></Dependencies>
  <Applications>
-  <Application Id="WinRust" Executable="WinRust.exe" uap10:TrustLevel="mediumIL" uap10:RuntimeBehavior="win32App">
-   <uap:VisualElements AppListEntry="none" DisplayName="WinRust" Description="WinRust shell" BackgroundColor="transparent" Square150x150Logo="Assets\Square150.png" Square44x44Logo="Assets\Square44.png"/>
+  <Application Id="WinFerris" Executable="WinFerris.exe" uap10:TrustLevel="mediumIL" uap10:RuntimeBehavior="win32App">
+   <uap:VisualElements AppListEntry="none" DisplayName="WinFerris" Description="WinFerris shell" BackgroundColor="transparent" Square150x150Logo="Assets\Square150.png" Square44x44Logo="Assets\Square44.png"/>
   </Application>
  </Applications>
  <Capabilities>

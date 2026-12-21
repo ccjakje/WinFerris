@@ -65,7 +65,7 @@ pub fn launch(path: &str, dir: Option<&str>) {
             MessageBoxW(
                 null_mut(),
                 wide(&format!("Could not open {path}")).as_ptr(),
-                wide("WinRust").as_ptr(),
+                wide("WinFerris").as_ptr(),
                 MB_ICONWARNING,
             );
         }
@@ -188,6 +188,45 @@ pub fn clock() -> (String, String) {
             format!("{:02}:{:02}", t.wHour, t.wMinute),
             format!("{}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay),
         )
+    }
+}
+
+pub fn folder_name(dir: &str) -> String {
+    if dir.is_empty() {
+        return "This PC".into();
+    }
+    let mut info = SHFILEINFOW::default();
+    if unsafe {
+        SHGetFileInfoW(
+            wide(dir).as_ptr(),
+            0,
+            &mut info,
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_DISPLAYNAME,
+        )
+    } != 0
+    {
+        let buf = info.szDisplayName;
+        let n = buf.iter().position(|v| *v == 0).unwrap_or(buf.len());
+        if n > 0 {
+            return String::from_utf16_lossy(&buf[..n]);
+        }
+    }
+    Path::new(dir)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(dir)
+        .into()
+}
+pub fn folder_icons(h: HWND, path: Option<&str>) {
+    for (kind, small) in [(ICON_SMALL, true), (ICON_BIG, false)] {
+        let icon = path.map_or(null_mut(), |p| icon_handle(p, small));
+        unsafe {
+            let old = SendMessageW(h, WM_SETICON, kind as usize, icon as isize) as HICON;
+            if !old.is_null() && old != icon {
+                DestroyIcon(old);
+            }
+        }
     }
 }
 
@@ -377,11 +416,19 @@ pub struct StartLayout {
 }
 pub fn start_pins(offline: bool) -> Option<StartLayout> {
     let path = Path::new(&known(&FOLDERID_LocalAppData))
-        .join("WinRust")
+        .join("WinFerris")
         .join("start-layout.tsv");
     if offline {
         return Some(parse_layout(
-            &std::fs::read_to_string(path).unwrap_or_default(),
+            &std::fs::read_to_string(path)
+                .or_else(|_| {
+                    std::fs::read_to_string(
+                        Path::new(&known(&FOLDERID_LocalAppData))
+                            .join("WinRust")
+                            .join("start-layout.tsv"),
+                    )
+                })
+                .unwrap_or_default(),
             apps(),
         ));
     }
@@ -442,7 +489,7 @@ fn parse_layout(text: &str, mut apps: Vec<(String, String)>) -> StartLayout {
     }
     apps.sort_by_cached_key(|a| a.0.to_lowercase());
     apps.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
-    apps.insert(0, ("WinRust Task Manager".into(), manager::executable()));
+    apps.insert(0, ("WinFerris Task Manager".into(), manager::executable()));
     StartLayout { pins, apps, icons }
 }
 thread_local! {pub(crate) static CONTEXT:RefCell<Option<windows::Win32::UI::Shell::IContextMenu>>=const{RefCell::new(None)};}

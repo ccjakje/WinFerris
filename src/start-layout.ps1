@@ -1,9 +1,9 @@
-# Called by WinRust with -NoProfile. Never execute strings from shortcuts.
+# Called by WinFerris with -NoProfile. Never execute strings from shortcuts.
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $env:PSModulePath = "$PSHOME\Modules"
 Import-Module "$PSHOME\Modules\StartLayout\StartLayout.psd1"
-$file = [IO.Path]::Combine([IO.Path]::GetTempPath(), "winrust-$([guid]::NewGuid()).json")
+$file = [IO.Path]::Combine([IO.Path]::GetTempPath(), "winferris-$([guid]::NewGuid()).json")
 try {
     Export-StartLayout -Path $file
     $layout = [IO.File]::ReadAllText($file) | ConvertFrom-Json

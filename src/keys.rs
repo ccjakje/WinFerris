@@ -91,7 +91,7 @@ pub fn start(h: HWND) -> Option<Hook> {
     let owner = h as usize;
     let (tx, rx) = std::sync::mpsc::channel();
     let thread = std::thread::Builder::new()
-        .name("WinRust shortcuts".into())
+        .name("WinFerris shortcuts".into())
         .spawn(move || unsafe {
             OWNER.set(owner as HWND);
             let mut msg = MSG::default();

@@ -177,7 +177,7 @@ unsafe extern "system" fn receive(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
 pub fn host(panel: HWND, preview: bool) -> HWND {
     unsafe {
         let name = wide(if preview {
-            "WinRust.Tray.Test"
+            "WinFerris.Tray.Test"
         } else {
             "Shell_TrayWnd"
         });
@@ -473,7 +473,7 @@ fn shell_notify_icon_round_trip() {
     unsafe {
         let old = GetThreadDesktop(windows_sys::Win32::System::Threading::GetCurrentThreadId());
         let desk = CreateDesktopW(
-            wide(&format!("WinRustTrayTest{}", std::process::id())).as_ptr(),
+            wide(&format!("WinFerrisTrayTest{}", std::process::id())).as_ptr(),
             null(),
             null(),
             0,

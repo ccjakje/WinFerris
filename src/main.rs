@@ -31,8 +31,7 @@ const SURFACE: usize = 7;
 const NOTICE: usize = 8;
 const SUBMENU: usize = 9;
 mod properties;
-const PROPERTIES: usize = 10;
-const COUNT: usize = 11;
+const COUNT: usize = 10;
 mod system;
 mod tray;
 mod ui;
@@ -125,14 +124,11 @@ enum Action {
     Tasks,
     Reveal,
     Props,
-    NativeProps,
-    CloseProps,
     Terminal,
     Copy,
 }
 #[derive(Default)]
 struct State {
-    details: properties::Details,
     files_only: bool,
     manager: manager::Manager,
     standalone: bool,
@@ -170,6 +166,8 @@ struct State {
     apps: Vec<(String, String)>,
     recent: Vec<String>,
     dir: String,
+    folder_title: String,
+    folder_icon: String,
     entries: Vec<(String, String, bool)>,
     error: Option<String>,
     back: Vec<String>,
@@ -383,7 +381,6 @@ fn layout_on(r: RECT) -> [R; COUNT] {
         R(r.left, r.top, w, h),
         R(r.right - 378, taskbar.1 - 128, 364, 116),
         R(0, 0, 254, 100),
-        R(center - 215, r.top + (h - 458) / 2, 430, 458),
     ]
 }
 fn resize_start(h: HWND) {
@@ -552,7 +549,7 @@ fn action(k: usize, a: Action, x: i32) {
             ToggleSidebar => state(|s| s.manager.collapsed = !s.manager.collapsed),
             Setup => {
                 if let Ok(mut path) = std::env::current_exe() {
-                    path.set_file_name("WinRust-Setup.exe");
+                    path.set_file_name("WinFerris-Setup.exe");
                     launch(&path.display().to_string(), None);
                 }
             }
@@ -568,7 +565,7 @@ fn action(k: usize, a: Action, x: i32) {
                 } else {
                     let remote = metrics::Channel::launch(h);
                     if remote.is_none() {
-                        MessageBoxW(h,wide("Monitoring was not started. Windows requires administrator approval for per-process disk and network events.").as_ptr(),wide("WinRust Task Manager").as_ptr(),MB_OK);
+                        MessageBoxW(h,wide("Monitoring was not started. Windows requires administrator approval for per-process disk and network events.").as_ptr(),wide("WinFerris Task Manager").as_ptr(),MB_OK);
                     }
                     state(|s| s.manager.remote = remote);
                 }
@@ -586,7 +583,7 @@ fn action(k: usize, a: Action, x: i32) {
             }
             TaskCopy(p) => copy_path(h, &p),
             TaskProps(p) => {
-                properties::open(p);
+                properties::open(h, p);
             }
             CloseApp => manager::end_task(h),
             Quit => PostQuitMessage(0),
@@ -649,7 +646,7 @@ fn action(k: usize, a: Action, x: i32) {
                 MessageBoxW(
                     h,
                     wide(include_str!("../THIRD-PARTY-NOTICES.txt")).as_ptr(),
-                    wide("WinRust - Third-party notices").as_ptr(),
+                    wide("WinFerris - Third-party notices").as_ptr(),
                     MB_OK,
                 );
             }
@@ -826,11 +823,7 @@ fn action(k: usize, a: Action, x: i32) {
                     s.selected = p;
                 });
             }
-            Props => properties::open(state(|s| s.selected.clone())),
-            CloseProps => {
-                ShowWindow(wins[PROPERTIES], SW_HIDE);
-            }
-            NativeProps => properties::native(wins[PROPERTIES]),
+            Props => properties::open(h, state(|s| s.selected.clone())),
         }
         redraw(h);
         if navigation {
@@ -929,7 +922,7 @@ fn input(k: usize, msg: &MSG) {
                 } else if k == FILES && x >= 164 && y >= 78 {
                     state(|s| s.selected.clear());
                     redraw(h);
-                } else if matches!(k, FILES | MANAGER | PROPERTIES) && y < 42 {
+                } else if matches!(k, FILES | MANAGER) && y < 42 {
                     ReleaseCapture();
                     SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
                 }
@@ -1088,7 +1081,6 @@ fn input(k: usize, msg: &MSG) {
                 action(k, Action::Props, x)
             }
             WM_KEYDOWN => match msg.wParam as u16 {
-                VK_RETURN if k == PROPERTIES => properties::native(h),
                 VK_DELETE if k == MANAGER && state(|s| matches!(s.manager.page, 0 | 5)) => {
                     action(k, Action::CloseApp, x)
                 }
@@ -1270,7 +1262,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             match m {
                 // The whole window is client area. Do not have USER32 copy the old
                 // pixels on a resize, the renderer already supplies the complete frame.
-                WM_NCACTIVATE => return DefWindowProcW(h, m, w, -1),
+                WM_NCACTIVATE => return 1,
                 WM_NCPAINT | 0x00AE | 0x00AF => return 0,
                 WM_NCCALCSIZE => {
                     return if w != 0 && resize::active() == Some(h) {
@@ -1389,11 +1381,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
         }
         match m {
-            WM_SHOWWINDOW if w != 0 && matches!(k, FILES | MANAGER | PROPERTIES) => {
+            WM_SHOWWINDOW if w != 0 && matches!(k, FILES | MANAGER) => {
                 PostMessageW(h, WM_APP + 18, 0, 0);
                 DefWindowProcW(h, m, w, l)
             }
-            n if n == WM_APP + 18 && matches!(k, FILES | MANAGER | PROPERTIES) => {
+            n if n == WM_APP + 18 && matches!(k, FILES | MANAGER) => {
                 if IsWindowVisible(h) != 0 {
                     DwmSetWindowAttribute(
                         h,
@@ -1424,7 +1416,29 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 DefWindowProcW(h, m, w, l)
             }
             n if n == WM_APP + 17 && k == FILES => {
-                let dir = state(|s| s.dir.clone());
+                let (dir, downloads) = state(|s| {
+                    (
+                        s.dir.clone(),
+                        s.folders
+                            .get(2)
+                            .is_some_and(|p| p.eq_ignore_ascii_case(&s.dir)),
+                    )
+                });
+                let title = folder_name(&dir);
+                let icon = if dir.is_empty() {
+                    "shell:MyComputerFolder"
+                } else if downloads {
+                    "shell:Downloads"
+                } else {
+                    &dir
+                };
+                SetWindowTextW(h, wide(&title).as_ptr());
+                folder_icons(h, Some(icon));
+                state(|s| {
+                    s.folder_title = title;
+                    s.folder_icon = icon.to_string()
+                });
+                redraw(h);
                 shellwin::sync(h as isize, Path::new(&dir));
                 0
             }
@@ -1531,17 +1545,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     }
                 });
                 0
-            }
-            WM_TIMER if k == PROPERTIES && w == 38 => {
-                if IsWindowVisible(h) == 0 || state(|s| s.details.poll()) {
-                    KillTimer(h, 38);
-                    redraw(h);
-                }
-                0
-            }
-            WM_SHOWWINDOW if k == PROPERTIES && w == 0 => {
-                state(|s| s.details.stop());
-                DefWindowProcW(h, m, w, l)
             }
             WM_ERASEBKGND => 1,
             WM_CLOSE if k == SURFACE => 0,
@@ -1737,7 +1740,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 MessageBoxW(
                     h,
                     wide("Could not save preferences").as_ptr(),
-                    wide("WinRust").as_ptr(),
+                    wide("WinFerris").as_ptr(),
                     MB_OK,
                 );
                 0
@@ -1940,8 +1943,8 @@ fn sync_monitors() {
                 if mirrors.len() == ix {
                     let h = CreateWindowExW(
                         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                        wide("WinRust.Desktop.v1").as_ptr(),
-                        wide("WinRust secondary").as_ptr(),
+                        wide("WinFerris.Desktop.v1").as_ptr(),
+                        wide("WinFerris secondary").as_ptr(),
                         WS_POPUP,
                         x,
                         y,
@@ -1982,12 +1985,12 @@ fn main() {
             if CoInitializeEx(null(), COINIT_MULTITHREADED as u32) < 0 {
                 std::process::exit(1);
             }
-            if MessageBoxW(null_mut(),wide("Register the local WinRust test MSIX for Windows notification access? This development package is unsigned. Notification consent is requested separately.").as_ptr(),wide("WinRust").as_ptr(),MB_YESNO|MB_DEFBUTTON2)!=IDYES{std::process::exit(2);}
+            if MessageBoxW(null_mut(),wide("Register the local WinFerris test MSIX for Windows notification access? This development package is unsigned. Notification consent is requested separately.").as_ptr(),wide("WinFerris").as_ptr(),MB_YESNO|MB_DEFBUTTON2)!=IDYES{std::process::exit(2);}
             if let Err(e) = notifications::register() {
                 MessageBoxW(
                     null_mut(),
                     wide(&format!("Registration failed. {e}")).as_ptr(),
-                    wide("WinRust").as_ptr(),
+                    wide("WinFerris").as_ptr(),
                     MB_ICONERROR,
                 );
                 std::process::exit(1);
@@ -2010,7 +2013,7 @@ fn main() {
         let supervised = std::env::args().nth(1).as_deref() == Some("--shell");
         let standalone = std::env::args().nth(1).as_deref() == Some("--shell-session")
             && GetShellWindow().is_null();
-        let class = wide("WinRust.Desktop.v1");
+        let class = wide("WinFerris.Desktop.v1");
         let folder = if std::env::args().nth(1).as_deref() == Some("--files-window") {
             let Some(path) = std::env::args()
                 .nth(2)
@@ -2023,17 +2026,16 @@ fn main() {
             None
         };
         let files_only = folder.is_some();
-        let existing = FindWindowW(class.as_ptr(), wide("WinRust").as_ptr());
+        let existing = FindWindowW(class.as_ptr(), wide("WinFerris Dock").as_ptr());
         if !files_only && !existing.is_null() {
-            ShowWindow(existing, SW_RESTORE);
-            SetForegroundWindow(existing);
+            PostMessageW(existing, WM_APP + 10, 1, 0);
             return;
         }
         if supervised {
             if !GetShellWindow().is_null()
                 || !FindWindowW(wide("Shell_TrayWnd").as_ptr(), null()).is_null()
             {
-                MessageBoxW(null_mut(),wide("Explorer is already running. Launch WinRust without --shell to run alongside it.").as_ptr(),wide("WinRust").as_ptr(),MB_OK);
+                MessageBoxW(null_mut(),wide("Explorer is already running. Launch WinFerris without --shell to run alongside it.").as_ptr(),wide("WinFerris").as_ptr(),MB_OK);
                 return;
             }
             // Keep a separate recovery process alive even if the UI crashes.
@@ -2050,7 +2052,7 @@ fn main() {
             if GetShellWindow().is_null() {
                 let explorer = Path::new(&known(&FOLDERID_Windows)).join("explorer.exe");
                 if std::process::Command::new(explorer).spawn().is_err() {
-                    MessageBoxW(null_mut(),wide("Explorer could not start. Press Ctrl+Shift+Esc and use Run new task to start explorer.exe.").as_ptr(),wide("WinRust").as_ptr(),MB_OK|MB_ICONERROR);
+                    MessageBoxW(null_mut(),wide("Explorer could not start. Press Ctrl+Shift+Esc and use Run new task to start explorer.exe.").as_ptr(),wide("WinFerris").as_ptr(),MB_OK|MB_ICONERROR);
                 }
             }
             return;
@@ -2068,7 +2070,7 @@ fn main() {
             return;
         }
         let mut apps = if files_only { vec![] } else { apps() };
-        apps.insert(0, ("WinRust Task Manager".into(), manager::executable()));
+        apps.insert(0, ("WinFerris Task Manager".into(), manager::executable()));
 
         let folders = [
             FOLDERID_Desktop,
@@ -2099,7 +2101,7 @@ fn main() {
         });
         let smoke = std::env::args().any(|a| a == "--smoke");
         for (k, r) in layout().into_iter().enumerate() {
-            if files_only && !matches!(k, FILES | START | MENU | SUBMENU | PROPERTIES) {
+            if files_only && !matches!(k, FILES | START | MENU | SUBMENU) {
                 continue;
             }
             if k == SURFACE && !standalone && !preview {
@@ -2107,24 +2109,23 @@ fn main() {
             }
             let name = [
                 if files_only {
-                    "WinRust Files"
+                    "WinFerris Files"
                 } else {
-                    "WinRust"
+                    "WinFerris"
                 },
-                "WinRust Dock",
-                "WinRust Tray",
-                "WinRust Start",
-                "WinRust Control",
-                "WinRust Menu",
-                "WinRust Task Manager",
-                "WinRust Desktop",
-                "WinRust Notification",
-                "WinRust Submenu",
-                "WinRust Properties",
+                "WinFerris Dock",
+                "WinFerris Tray",
+                "WinFerris Start",
+                "WinFerris Control",
+                "WinFerris Menu",
+                "WinFerris Task Manager",
+                "WinFerris Desktop",
+                "WinFerris Notification",
+                "WinFerris Submenu",
             ][k];
             let ex = if k == SURFACE {
                 WS_EX_TOOLWINDOW
-            } else if matches!(k, FILES | MANAGER | PROPERTIES) {
+            } else if matches!(k, FILES | MANAGER) {
                 WS_EX_APPWINDOW
             } else {
                 WS_EX_TOPMOST
@@ -2139,12 +2140,11 @@ fn main() {
                 ex,
                 class.as_ptr(),
                 wide(name).as_ptr(),
-                WS_POPUP
-                    | if k == FILES || k == MANAGER {
-                        WS_CAPTION | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU
-                    } else {
-                        0
-                    },
+                if matches!(k, FILES | MANAGER) {
+                    WS_OVERLAPPEDWINDOW
+                } else {
+                    WS_POPUP
+                },
                 r.0,
                 r.1,
                 r.2,
@@ -2230,7 +2230,7 @@ fn main() {
                 .map(|id| std::path::PathBuf::from(known(&id))),
             );
         }
-        PostMessageW(files, WM_APP + 17, 0, 0);
+        SendMessageW(files, WM_APP + 17, 0, 0);
         let tray_host = if standalone || preview {
             tray::host(owner, preview)
         } else {
@@ -2250,7 +2250,7 @@ fn main() {
                 null_mut(),
                 wide("The notification area could not start. Returning to the system shell.")
                     .as_ptr(),
-                wide("WinRust").as_ptr(),
+                wide("WinFerris").as_ptr(),
                 MB_OK | MB_ICONERROR,
             );
             return;
@@ -2280,6 +2280,7 @@ fn main() {
             }
             SetTimer(state(|s| s.win[DOCK]), 24, 450, None);
         }
+        let _sheets = properties::watch();
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             if msg.message == WM_NCLBUTTONDOWN
@@ -2329,6 +2330,7 @@ fn main() {
         if !tray_host.is_null() {
             DestroyWindow(tray_host);
         }
+        folder_icons(files, None);
         shellwin::revoke();
         spaces::restore_all();
         drop(hook);

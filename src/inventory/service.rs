@@ -118,7 +118,7 @@ fn confirm(owner: HWND, name: &str, op: Operation) -> bool {
                 op.label()
             ))
             .as_ptr(),
-            wide("WinRust Task Manager").as_ptr(),
+            wide("WinFerris Task Manager").as_ptr(),
             MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
         ) == IDYES
     }

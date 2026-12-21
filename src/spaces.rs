@@ -41,7 +41,7 @@ pub fn native_shortcut(key: u16) {
 }
 
 fn tag(pid: u32) -> Vec<u16> {
-    wide(&format!("WinRust.Parked.{pid}"))
+    wide(&format!("WinFerris.Parked.{pid}"))
 }
 pub fn parked(h: HWND) -> bool {
     unsafe { !GetPropW(h, tag(std::process::id()).as_ptr()).is_null() }

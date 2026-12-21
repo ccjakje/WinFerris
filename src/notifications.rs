@@ -160,7 +160,7 @@ pub fn register() -> windows::core::Result<()> {
     };
     let dir = Path::new(&known(&FOLDERID_LocalAppData))
         .join("Programs")
-        .join("WinRust");
+        .join("WinFerris");
     let path = dir
         .to_string_lossy()
         .replace('\\', "/")
@@ -172,7 +172,7 @@ pub fn register() -> windows::core::Result<()> {
     options.SetExternalLocationUri(&uri("")?)?;
     options.SetAllowUnsigned(true)?;
     let result = PackageManager::new()?
-        .AddPackageByUriAsync(&uri("WinRust.msix")?, &options)?
+        .AddPackageByUriAsync(&uri("WinFerris.msix")?, &options)?
         .join()?;
     result.ExtendedErrorCode()?.ok()
 }

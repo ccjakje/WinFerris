@@ -8,7 +8,6 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
         if s.muted { "\u{e74f}" } else { "\u{e767}" },
     ];
     match k {
-        PROPERTIES => s.details.draw(c),
         NOTICE => tray::render_notice(c),
         SURFACE => {
             let (pitch, rows, capacity) = desktop_grid(s, w, h);
@@ -67,7 +66,7 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
                     "Display settings",
                     Run("ms-settings:display".into()),
                 ),
-                (147, "\u{e790}", "Personalize WinRust", Settings),
+                (147, "\u{e790}", "Personalize WinFerris", Settings),
                 (189, "\u{e8de}", "Show more options", More),
             ] {
                 c.hit(R(5, y, w - 10, 32), a);
@@ -326,14 +325,14 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
                 (7, "\u{e8b7}", "File Explorer", Files),
                 (43, "\u{e9d9}", "Task Manager", Manager),
                 (79, "\u{e72c}", "Refresh Windows pins", ReloadPins),
-                (115, "\u{e790}", "Appearance", Settings),
+                (115, "\u{e790}", "WinFerris Settings", Settings),
                 (
                     159,
                     "\u{e8bb}",
                     if s.standalone {
                         "Explorer for this session"
                     } else {
-                        "Exit WinRust"
+                        "Exit WinFerris"
                     },
                     Quit,
                 ),
@@ -414,30 +413,8 @@ fn files(c: &mut Canvas, s: &State) {
         (10. * (1. - (t.elapsed().as_secs_f32() / 0.145).min(1.)).powi(3)).round() as i32
     });
     let accent = accent();
-    c.icon(
-        3,
-        3,
-        16,
-        if home {
-            "shell:MyComputerFolder"
-        } else {
-            &s.dir
-        },
-    );
-    c.text(
-        R(24, 0, w - 180, 23),
-        if home {
-            "This PC"
-        } else {
-            Path::new(&s.dir)
-                .file_name()
-                .and_then(|v| v.to_str())
-                .unwrap_or(&s.dir)
-        },
-        12,
-        WHITE,
-        false,
-    );
+    c.icon(3, 3, 16, &s.folder_icon);
+    c.text(R(24, 0, w - 180, 23), &s.folder_title, 12, WHITE, false);
     crate::ui::caption(c);
     for (x, g, a) in [
         (0, "\u{e76b}", Back),
@@ -449,7 +426,7 @@ fn files(c: &mut Canvas, s: &State) {
         c.hit(r, a);
         c.text(r, g, 13, WHITE, true);
     }
-    c.icon(190, 41, 16, "shell:MyComputerFolder");
+    c.icon(190, 41, 16, &s.folder_icon);
     let path = if home { "This PC" } else { &s.dir };
     let pw = (path.chars().count() as i32 * 7 + 10).min(w - 510).max(46);
     c.fill(R(222, 33, pw, 32), 0x1d1d1f, 4);

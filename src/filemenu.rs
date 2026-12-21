@@ -599,7 +599,7 @@ pub fn error(h: HWND, msg: &str) {
         MessageBoxW(
             h,
             wide(msg).as_ptr(),
-            wide("WinRust").as_ptr(),
+            wide("WinFerris").as_ptr(),
             MB_ICONERROR,
         );
     }
@@ -657,10 +657,10 @@ fn zip(path: &Path) -> std::io::Result<std::path::PathBuf> {
 
 #[test]
 fn archive_preserves_names_and_existing_files() {
-    let dir = std::env::temp_dir().join(format!("winrust-zip-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("winferris-zip-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let input = dir.join("-sample space.txt");
-    std::fs::write(&input, b"WinRust").unwrap();
+    std::fs::write(&input, b"WinFerris").unwrap();
     let folder = dir.join("sample folder");
     std::fs::create_dir(&folder).unwrap();
     let nested = folder.join("simple.txt");
@@ -683,7 +683,7 @@ fn archive_preserves_names_and_existing_files() {
         .arg(&a)
         .output()
         .unwrap();
-    assert_eq!(output.stdout, b"WinRust");
+    assert_eq!(output.stdout, b"WinFerris");
     for path in [a, b, input] {
         std::fs::remove_file(path).unwrap();
     }

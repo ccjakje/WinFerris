@@ -190,7 +190,7 @@ fn native_popup() {
         }
     }
     unsafe {
-        let name = wide("WinRust.NativeResize.Test");
+        let name = wide("WinFerris.NativeResize.Test");
         let class = WNDCLASSW {
             lpfnWndProc: Some(test_proc),
             lpszClassName: name.as_ptr(),

@@ -157,8 +157,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "winrust"
-version = "0.12.0"
+name = "winferris"
+version = "0.13.0"
 dependencies = [
  "windows",
  "windows-core",

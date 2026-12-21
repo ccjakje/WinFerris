@@ -472,7 +472,7 @@ pub fn end_task(owner: HWND) {
         if MessageBoxW(
             owner,
             wide(&text).as_ptr(),
-            wide("WinRust Task Manager").as_ptr(),
+            wide("WinFerris Task Manager").as_ptr(),
             MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
         ) == IDYES
         {
