@@ -70,11 +70,20 @@ impl super::Manager {
                             ));
                         }
                         path = r.path.clone();
-                        v.push((
-                            "\u{e713}",
-                            "Startup settings",
-                            Run("ms-settings:startupapps".into()),
-                        ));
+                        let (label, target) = match r.columns.get(4).map(String::as_str) {
+                            Some("Service") => ("Open Services", "services.msc"),
+                            Some("Scheduled task") => ("Task Scheduler", "taskschd.msc"),
+                            _ => ("Startup settings", "ms-settings:startupapps"),
+                        };
+                        let target = if target.ends_with(".msc") {
+                            Path::new(&known(&FOLDERID_System))
+                                .join(target)
+                                .display()
+                                .to_string()
+                        } else {
+                            target.into()
+                        };
+                        v.push(("\u{e713}", label, Run(target)));
                     } else {
                         for op in inventory::service::OPS {
                             if op.allowed(r) {

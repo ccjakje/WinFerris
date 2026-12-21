@@ -452,7 +452,19 @@ pub fn menu(c: &mut Canvas, items: &[Item], offset: usize) {
             } else if !icon.is_empty() {
                 c.icon(17, y + 8, 16, icon)
             }
-            c.text(R(46, y, c.w - 57, 32), label, 13, WHITE, false);
+            let left = if icon.is_empty() {
+                if matches!(items.first(), Some(Item(_, _, Some(Action::Arrange(_))))) {
+                    38
+                } else {
+                    16
+                }
+            } else {
+                46
+            };
+            c.text(R(left, y, c.w - left - 9, 32), label, 13, WHITE, false);
+            if matches!(a, Action::PowerMenu) {
+                c.glyph(R(c.w - 32, y, 24, 32), "\u{e76c}");
+            }
             y += 33;
         } else {
             c.fill(R(10, y + 4, c.w - 20, 1), LINE, 0);
@@ -856,4 +868,147 @@ pub fn change_alpha(delta: i32) {
             redraw(h);
         }
     });
+}
+
+pub fn menu_width(items: &[Item]) -> i32 {
+    if is_history(items) {
+        374
+    } else if matches!(items.first(), Some(Item(_, _, Some(Action::Arrange(_))))) {
+        256
+    } else if items
+        .iter()
+        .any(|i| matches!(i.2, Some(Action::PowerMenu | Action::Power(_))))
+    {
+        206
+    } else {
+        294
+    }
+}
+pub fn quick(start: bool) {
+    use Action::*;
+    let run = |label: &str, target: &str| {
+        let path = if target.ends_with(".msc") {
+            Path::new(&known(&FOLDERID_System))
+                .join(target)
+                .display()
+                .to_string()
+        } else if target == "wt.exe" {
+            Path::new(&known(&FOLDERID_LocalAppData))
+                .join(r"Microsoft\WindowsApps\wt.exe")
+                .display()
+                .to_string()
+        } else {
+            target.into()
+        };
+        row("", label, Run(path))
+    };
+    let items = if start {
+        vec![
+            run("Installed apps", "ms-settings:appsfeatures"),
+            run("Power Options", "ms-settings:powersleep"),
+            run("Event Viewer", "eventvwr.msc"),
+            run("System", "ms-settings:about"),
+            run("Device Manager", "devmgmt.msc"),
+            run("Network Connections", "ms-settings:network"),
+            run("Disk Management", "diskmgmt.msc"),
+            run("Computer Management", "compmgmt.msc"),
+            run("Terminal", "wt.exe"),
+            row("", "Terminal (Admin)", AdminTerminal),
+            line(),
+            row("", "Task Manager", Manager),
+            run("Settings", "ms-settings:"),
+            row("", "File Explorer", Files),
+            row("", "Search", Show(START)),
+            row("", "Run", RunTask),
+            line(),
+            row("", "Shut down or sign out", PowerMenu),
+            row("", "Desktop", Desktop),
+        ]
+    } else {
+        vec![
+            row("", "Cascade windows", Arrange(0)),
+            row("", "Show windows stacked", Arrange(1)),
+            row("", "Show windows side by side", Arrange(2)),
+            row("", "Show the desktop", Desktop),
+            line(),
+            row("", "Task Manager", Manager),
+            line(),
+            row("", "Properties", BarOptions),
+            row("", "Taskbar settings", Settings),
+        ]
+    };
+    show(items)
+}
+pub fn options() {
+    use Action::*;
+    let mut items = vec![
+        row("", "File Explorer", Files),
+        row("", "Refresh Windows pins", ReloadPins),
+        row("", "Appearance", Settings),
+        row("", "Third-party notices", Notices),
+        line(),
+    ];
+    if state(|s| s.standalone) {
+        items.push(row("", "Manage sign-in shell", Setup));
+        items.push(row("", "Explorer for this session", Quit));
+    } else {
+        items.push(row("", "Exit WinRust", Quit));
+    }
+    show(items)
+}
+pub fn power_menu() {
+    show(
+        ["Sign out", "Shut down", "Restart"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| row("", name, Action::Power(i)))
+            .collect(),
+    )
+}
+pub fn power(i: usize) {
+    let Some(&(name, arg)) = [("Sign out", "/l"), ("Shut down", "/s"), ("Restart", "/r")].get(i)
+    else {
+        return;
+    };
+    unsafe {
+        if MessageBoxW(
+            state(|s| s.win[DOCK]),
+            wide(&format!("{name} now? Save your work first.")).as_ptr(),
+            wide("WinRust").as_ptr(),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+        ) != IDYES
+        {
+            return;
+        }
+    }
+    use std::os::windows::process::CommandExt;
+    let mut cmd =
+        std::process::Command::new(Path::new(&known(&FOLDERID_System)).join("shutdown.exe"));
+    cmd.creation_flags(0x08000000).arg(arg);
+    if i != 0 {
+        cmd.args(["/t", "0"]);
+    }
+    if let Err(e) = cmd.spawn() {
+        filemenu::error(state(|s| s.win[DOCK]), &e.to_string());
+    }
+}
+pub fn arrange(mode: u8) {
+    unsafe {
+        let r = pointer_area();
+        if mode == 0 {
+            CascadeWindows(null_mut(), MDITILE_SKIPDISABLED, &r, 0, null());
+        } else {
+            TileWindows(
+                null_mut(),
+                if mode == 1 {
+                    MDITILE_HORIZONTAL
+                } else {
+                    MDITILE_VERTICAL
+                },
+                &r,
+                0,
+                null(),
+            );
+        }
+    }
 }

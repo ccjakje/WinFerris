@@ -10,7 +10,7 @@ using System.Reflection;
 using System.Security.Principal;
 using System.Windows.Forms;
 
-[assembly: AssemblyVersion("0.11.0.0")]
+[assembly: AssemblyVersion("0.12.0.0")]
 [assembly: AssemblyProduct("WinRust Setup")]
 [assembly: AssemblyCompany("ccjakje")]
 
@@ -143,7 +143,7 @@ sealed class Setup : Form {
         ClientSize=new Size(492,IdentityTest ? 450 : 402); StartPosition=FormStartPosition.CenterScreen;
         FormBorderStyle=FormBorderStyle.FixedDialog; MaximizeBox=false;
         BackColor=Color.FromArgb(30,31,34); ForeColor=Color.WhiteSmoke;
-        Controls.Add(new Label{Left=26,Top=20,Width=440,Height=40,Text="WinRust   0.11.0",Font=new Font("Segoe UI Semibold",19)});
+        Controls.Add(new Label{Left=26,Top=20,Width=440,Height=40,Text="WinRust   0.12.0",Font=new Font("Segoe UI Semibold",19)});
         status.SetBounds(28,66,440,27);status.ForeColor=Color.LightSkyBlue;Controls.Add(status);Status();
         AddButton(104,"Install or update for this account",delegate {Install();MessageBox.Show("Installed in "+Root+"\nSign-in settings are unchanged.",Caption);});
         AddButton(152,"Run alongside Explorer",delegate { Install(); Process.Start(App); });

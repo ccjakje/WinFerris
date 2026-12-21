@@ -24,12 +24,15 @@ mod manager;
 mod metrics;
 mod notifications;
 mod resize;
+mod shellwin;
 mod spaces;
 const MANAGER: usize = 6;
 const SURFACE: usize = 7;
 const NOTICE: usize = 8;
 const SUBMENU: usize = 9;
-const COUNT: usize = 10;
+mod properties;
+const PROPERTIES: usize = 10;
+const COUNT: usize = 11;
 mod system;
 mod tray;
 mod ui;
@@ -46,6 +49,12 @@ enum Action {
     Show(usize),
     Files,
     ReloadPins,
+    Notices,
+    PowerMenu,
+    Power(usize),
+    BarOptions,
+    Arrange(u8),
+    AdminTerminal,
     History,
     Space(spaces::Command),
     ReadNotice(u64),
@@ -116,11 +125,14 @@ enum Action {
     Tasks,
     Reveal,
     Props,
+    NativeProps,
+    CloseProps,
     Terminal,
     Copy,
 }
 #[derive(Default)]
 struct State {
+    details: properties::Details,
     files_only: bool,
     manager: manager::Manager,
     standalone: bool,
@@ -205,6 +217,11 @@ impl State {
         self.scroll = 0;
         self.error = None;
         self.dir = path;
+        if !self.win[FILES].is_null() {
+            unsafe {
+                PostMessageW(self.win[FILES], WM_APP + 17, 0, 0);
+            }
+        }
         self.entries = if self.dir.is_empty() {
             self.drives = drives();
             vec![]
@@ -366,6 +383,7 @@ fn layout_on(r: RECT) -> [R; COUNT] {
         R(r.left, r.top, w, h),
         R(r.right - 378, taskbar.1 - 128, 364, 116),
         R(0, 0, 254, 100),
+        R(center - 215, r.top + (h - 458) / 2, 430, 458),
     ]
 }
 fn resize_start(h: HWND) {
@@ -439,11 +457,7 @@ fn popup(k: usize) {
                 state(|s| (!s.bar.menu.is_empty()).then(|| dock::height(&s.bar.menu)))
             {
                 r.3 = height;
-                r.2 = if state(|s| dock::is_history(&s.bar.menu)) {
-                    374
-                } else {
-                    294
-                };
+                r.2 = state(|s| dock::menu_width(&s.bar.menu));
             } else if let Some(height) = state(|s| s.file_menu.as_ref().map(filemenu::Menu::height))
             {
                 r.2 = state(|s| s.file_menu.as_ref().map_or(316, filemenu::Menu::width));
@@ -572,13 +586,12 @@ fn action(k: usize, a: Action, x: i32) {
             }
             TaskCopy(p) => copy_path(h, &p),
             TaskProps(p) => {
-                SHObjectProperties(h, SHOP_FILEPATH as u32, wide(&p).as_ptr(), null());
+                properties::open(p);
             }
             CloseApp => manager::end_task(h),
             Quit => PostQuitMessage(0),
-            Hide if k == FILES && state(|s| s.files_only) => PostQuitMessage(0),
             Hide => {
-                ShowWindow(h, SW_HIDE);
+                PostMessageW(h, WM_CLOSE, 0, 0);
             }
             Min => {
                 ShowWindow(h, SW_MINIMIZE);
@@ -632,6 +645,34 @@ fn action(k: usize, a: Action, x: i32) {
             Dismiss => tray::finish(NIN_BALLOONHIDE),
             Listen => notifications::request(),
             ClearNotices => tray::clear(),
+            Notices => {
+                MessageBoxW(
+                    h,
+                    wide(include_str!("../THIRD-PARTY-NOTICES.txt")).as_ptr(),
+                    wide("WinRust - Third-party notices").as_ptr(),
+                    MB_OK,
+                );
+            }
+            PowerMenu => dock::power_menu(),
+            Power(i) => dock::power(i),
+            BarOptions => dock::options(),
+            Arrange(i) => dock::arrange(i),
+            AdminTerminal => {
+                let wt =
+                    Path::new(&known(&FOLDERID_LocalAppData)).join(r"Microsoft\WindowsApps\wt.exe");
+                if ShellExecuteW(
+                    h,
+                    wide("runas").as_ptr(),
+                    wide(&wt.to_string_lossy()).as_ptr(),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                ) as usize
+                    <= 32
+                {
+                    filemenu::error(h, "Could not start Windows Terminal as administrator.");
+                }
+            }
             ReloadPins => {
                 state(|s| s.import_disabled = false);
                 refresh_pins()
@@ -785,14 +826,11 @@ fn action(k: usize, a: Action, x: i32) {
                     s.selected = p;
                 });
             }
-            Props => {
-                SHObjectProperties(
-                    h,
-                    SHOP_FILEPATH as u32,
-                    wide(&state(|s| s.selected.clone())).as_ptr(),
-                    null(),
-                );
+            Props => properties::open(state(|s| s.selected.clone())),
+            CloseProps => {
+                ShowWindow(wins[PROPERTIES], SW_HIDE);
             }
+            NativeProps => properties::native(wins[PROPERTIES]),
         }
         redraw(h);
         if navigation {
@@ -891,7 +929,7 @@ fn input(k: usize, msg: &MSG) {
                 } else if k == FILES && x >= 164 && y >= 78 {
                     state(|s| s.selected.clear());
                     redraw(h);
-                } else if (k == FILES || k == MANAGER) && y < 42 {
+                } else if matches!(k, FILES | MANAGER | PROPERTIES) && y < 42 {
                     ReleaseCapture();
                     SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
                 }
@@ -915,13 +953,10 @@ fn input(k: usize, msg: &MSG) {
                     dock::click(i, true);
                     return;
                 }
-                state(|s| {
-                    s.desk_menu = false;
-                    s.tray_open = false;
-                    s.bar.menu.clear();
-                    s.selected.clear()
-                });
-                popup(MENU)
+                let mut rect = RECT::default();
+                GetClientRect(h, &mut rect);
+                let start = state(|s| s.bar.origin(rect.right) + 10);
+                dock::quick(k == DOCK && (start..start + 42).contains(&x))
             }
             WM_RBUTTONUP if k == MANAGER => manager::context::show(hit()),
             WM_RBUTTONUP if k == FILES => {
@@ -1053,6 +1088,7 @@ fn input(k: usize, msg: &MSG) {
                 action(k, Action::Props, x)
             }
             WM_KEYDOWN => match msg.wParam as u16 {
+                VK_RETURN if k == PROPERTIES => properties::native(h),
                 VK_DELETE if k == MANAGER && state(|s| matches!(s.manager.page, 0 | 5)) => {
                     action(k, Action::CloseApp, x)
                 }
@@ -1234,6 +1270,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             match m {
                 // The whole window is client area. Do not have USER32 copy the old
                 // pixels on a resize, the renderer already supplies the complete frame.
+                WM_NCACTIVATE => return DefWindowProcW(h, m, w, -1),
+                WM_NCPAINT | 0x00AE | 0x00AF => return 0,
                 WM_NCCALCSIZE => {
                     return if w != 0 && resize::active() == Some(h) {
                         WVR_REDRAW as isize
@@ -1351,6 +1389,24 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
         }
         match m {
+            WM_SHOWWINDOW if w != 0 && matches!(k, FILES | MANAGER | PROPERTIES) => {
+                PostMessageW(h, WM_APP + 18, 0, 0);
+                DefWindowProcW(h, m, w, l)
+            }
+            n if n == WM_APP + 18 && matches!(k, FILES | MANAGER | PROPERTIES) => {
+                if IsWindowVisible(h) != 0 {
+                    DwmSetWindowAttribute(
+                        h,
+                        DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                        (&1u32 as *const u32).cast(),
+                        4,
+                    );
+                    let glass = setup_window(h, k);
+                    state(|s| s.glass[k] = glass);
+                    redraw(h);
+                }
+                0
+            }
             WM_DWMCOMPOSITIONCHANGED | WM_THEMECHANGED if matches!(k, FILES | MANAGER) => {
                 let result = DefWindowProcW(h, m, w, l);
                 let glass = setup_window(h, k);
@@ -1366,6 +1422,39 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 border(h, k);
                 redraw(h);
                 DefWindowProcW(h, m, w, l)
+            }
+            n if n == WM_APP + 17 && k == FILES => {
+                let dir = state(|s| s.dir.clone());
+                shellwin::sync(h as isize, Path::new(&dir));
+                0
+            }
+            shellwin::WM_SHELL_SELECT if k == FILES => {
+                if let Some(path) = shellwin::take()
+                    && let Some(parent) = path.parent()
+                {
+                    state(|s| {
+                        s.navigate(parent.display().to_string());
+                        if let Some(i) = s
+                            .entries
+                            .iter()
+                            .position(|e| e.1.eq_ignore_ascii_case(&path.to_string_lossy()))
+                        {
+                            s.selected = s.entries[i].1.clone();
+                            s.scroll = i.saturating_sub(3);
+                        }
+                    });
+                    ShowWindow(
+                        h,
+                        if IsIconic(h) != 0 {
+                            SW_RESTORE
+                        } else {
+                            SW_SHOW
+                        },
+                    );
+                    SetForegroundWindow(h);
+                    redraw(h);
+                }
+                0
             }
             n if n == WM_APP + 12 && k == DOCK => {
                 tray::queue(
@@ -1443,6 +1532,17 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 });
                 0
             }
+            WM_TIMER if k == PROPERTIES && w == 38 => {
+                if IsWindowVisible(h) == 0 || state(|s| s.details.poll()) {
+                    KillTimer(h, 38);
+                    redraw(h);
+                }
+                0
+            }
+            WM_SHOWWINDOW if k == PROPERTIES && w == 0 => {
+                state(|s| s.details.stop());
+                DefWindowProcW(h, m, w, l)
+            }
             WM_ERASEBKGND => 1,
             WM_CLOSE if k == SURFACE => 0,
             WM_WINDOWPOSCHANGING if k == SURFACE && l != 0 => {
@@ -1451,6 +1551,19 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 0
             }
             WM_CLOSE => {
+                if matches!(k, FILES | MANAGER) && IsIconic(h) == 0 && IsWindowVisible(h) != 0 {
+                    let mut enabled = 0i32;
+                    if SystemParametersInfoW(
+                        SPI_GETCLIENTAREAANIMATION,
+                        0,
+                        (&raw mut enabled).cast(),
+                        0,
+                    ) != 0
+                        && enabled != 0
+                    {
+                        AnimateWindow(h, 115, AW_HIDE | AW_BLEND);
+                    }
+                }
                 if k == DOCK || k == TRAY || (k == FILES && state(|s| s.files_only)) {
                     PostQuitMessage(0)
                 } else {
@@ -1986,7 +2099,7 @@ fn main() {
         });
         let smoke = std::env::args().any(|a| a == "--smoke");
         for (k, r) in layout().into_iter().enumerate() {
-            if files_only && !matches!(k, FILES | START | MENU | SUBMENU) {
+            if files_only && !matches!(k, FILES | START | MENU | SUBMENU | PROPERTIES) {
                 continue;
             }
             if k == SURFACE && !standalone && !preview {
@@ -2007,10 +2120,11 @@ fn main() {
                 "WinRust Desktop",
                 "WinRust Notification",
                 "WinRust Submenu",
+                "WinRust Properties",
             ][k];
             let ex = if k == SURFACE {
                 WS_EX_TOOLWINDOW
-            } else if k == FILES || k == MANAGER {
+            } else if matches!(k, FILES | MANAGER | PROPERTIES) {
                 WS_EX_APPWINDOW
             } else {
                 WS_EX_TOPMOST
@@ -2027,7 +2141,7 @@ fn main() {
                 wide(name).as_ptr(),
                 WS_POPUP
                     | if k == FILES || k == MANAGER {
-                        WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU
+                        WS_CAPTION | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU
                     } else {
                         0
                     },
@@ -2056,6 +2170,17 @@ fn main() {
                 }
                 s.glass[k] = glass
             });
+            if matches!(k, FILES | MANAGER) {
+                SetWindowPos(
+                    h,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
             if k == DOCK || k == TRAY {
                 position_panel(h, k, r);
             } else if k == SURFACE {
@@ -2090,6 +2215,22 @@ fn main() {
             }
         }
         let owner = state(|s| s.win[DOCK]);
+        let files = state(|s| s.win[FILES]);
+        if standalone && !smoke && !files_only {
+            shellwin::register_resident(
+                files as isize,
+                &[
+                    FOLDERID_Desktop,
+                    FOLDERID_Downloads,
+                    FOLDERID_Documents,
+                    FOLDERID_Pictures,
+                    FOLDERID_Music,
+                    FOLDERID_Videos,
+                ]
+                .map(|id| std::path::PathBuf::from(known(&id))),
+            );
+        }
+        PostMessageW(files, WM_APP + 17, 0, 0);
         let tray_host = if standalone || preview {
             tray::host(owner, preview)
         } else {
@@ -2188,6 +2329,7 @@ fn main() {
         if !tray_host.is_null() {
             DestroyWindow(tray_host);
         }
+        shellwin::revoke();
         spaces::restore_all();
         drop(hook);
         state(|s| s.manager.stop());

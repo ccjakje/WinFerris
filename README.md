@@ -2,7 +2,7 @@
 
 A Windows 11 companion shell by [ccjakje](https://github.com/ccjakje), written in Rust with Win32, Direct2D and DirectWrite.
 
-**0.11.0 · experimental** &nbsp; [Build](#build) · [Controls](#controls) · [Windows pins](#windows-pins) · [Task Manager](#task-manager) · [Contributing](CONTRIBUTING.md)
+**0.12.0 · experimental** &nbsp; [Build](#build) · [Controls](#controls) · [Windows pins](#windows-pins) · [Task Manager](#task-manager) · [Contributing](CONTRIBUTING.md)
 
 Run WinRust alongside Explorer by default. An optional per-user installer supports an experimental sign-in shell. Keep a working copy of Setup and try companion mode first.
 
@@ -32,13 +32,13 @@ Run it as a standard user. To exit, right-click empty taskbar space or the clock
 
 | Surface | What to do |
 | --- | --- |
-| Taskbar | Click to switch, restore or minimize. Click a group to pick a window. Middle-click to launch another instance where supported. Scroll for overflow. |
+| Taskbar | Click to switch, restore or minimize. Click a group to pick a window. Middle-click to launch another instance where supported. Scroll for overflow. Right-click Start for system tools and power options. Right-click empty space for window arrangement, Task Manager and taskbar settings. **Properties** opens WinRust options, notices and exit or recovery commands. |
 | Window list | The overlapping rectangles open Task View in companion mode or WinRust desktops and windows in standalone mode. Bypass the list by clicking a single running app. The far right edge toggles the desktop. |
 | Start | Type to search, press Enter to launch the first match or choose **All apps**. Recent paths stay in memory. |
-| Files | Click once to select a drive, folder or file. Double-click or press Enter to open. Sidebar links open immediately. Type to filter. Backspace goes back with an empty filter. F5 reloads. |
+| Files | Click once to select a drive, folder or file. Double-click or press Enter to open. Sidebar links open immediately. Type to filter. Backspace goes back with an empty filter. F5 reloads. Alt+Enter opens an acrylic overview. **All properties & tabs** or Enter opens the original Windows property sheet including installed extensions. Native pages keep their own theme. |
 | Context menu | Right-click an item for file-specific actions and registered extensions. Open folders in another WinRust window, choose a file handler in **Open with**, or create a sibling ZIP with Windows tar. Use Ctrl+C to copy and Ctrl+Shift+C to copy the path. **Show more options** keeps the original Shell menu, including Git and classic submenus. Shift+F10 opens the extended menu. F2 renames the selected item. Commands available only inside Explorer may be absent. |
 | Clock | Click the time for notifications. Click network or sound for quick settings, volume and media keys. Connectivity and display links open Windows Settings. |
-| Windows | Drag any edge or corner to resize Files or Task Manager. Windows handles pointer sizing with a capture fallback. On supported Windows 11 builds the system acrylic backdrop stays active during sizing. Windows can suppress transparency. Mouse side buttons navigate back and forward in Files. Files and the Processes table reuse unscaled previews during a drag and refit text on release. Other Task Manager views reflow live. Green minimizes, yellow expands or restores, red hides. Reopen Files from the dock menu. |
+| Windows | Drag any edge or corner to resize Files or Task Manager. Windows handles pointer sizing with a capture fallback. On supported Windows 11 builds the system acrylic backdrop stays active during sizing. Windows can suppress transparency. Mouse side buttons navigate back and forward in Files. Files and the Processes table reuse unscaled previews during a drag and refit text on release. Other Task Manager views reflow live. Green minimizes, yellow expands or restores, red hides. Reopen Files from the Start button context menu. Windows controls minimize and maximize transitions. Close requests a short fade when client animations are enabled. |
 
 ## Taskbar and appearance
 
@@ -74,6 +74,7 @@ Right-click empty taskbar space or the clock and select Task Manager. Type a pro
 - App history is temporary and measures CPU and available network data for observed foreground apps. Delete usage history clears only WinRust counters. App history notification counts are unavailable.
 - Users lists interactive sessions. Click a session to expand. Details shows available process metadata.
 - Startup apps scans Run keys, Startup folders and registered packaged tasks in the background. Enable and Disable update the user's StartupApproved flag or existing AppModel task State. The latter is an undocumented Windows setting. Policy-controlled entries stay read-only. Listing a task here does not add it to the standalone launcher.
+- **Source** also includes accessible non-hidden boot and logon tasks outside the Microsoft task folder, plus automatic Win32 services with local executables outside the Windows directory. Task toggles use Task Scheduler permissions and affect the entire task, including any other triggers. Open Services to change a service's startup type. Windows remains responsible for launching tasks and services.
 - Startup impact estimates Low, Medium or High from CPU time and disk bytes in the newest readable Windows StartupInfo report containing that executable. Reports can be old and commands sharing an executable can share a rating. Missing measurements show Not measured or None for disabled entries.
 - Services supports Start, Stop and Restart from the toolbar or context menu. Windows may request elevation for the selected operation. Restart waits for the service to stop before starting it again. A failed start can leave it stopped. Open Services opens the Windows management console.
 - Performance shows memory composition, disk transfers, network addresses and GPU engine and memory charts. Select an engine label to change the chart. Hardware data depends on firmware and driver support. GPU hardware data uses the first DXGI adapter, which may differ from the first performance counter adapter on multi-GPU systems.
@@ -119,3 +120,9 @@ The taskbar overlays the bottom of each work area. In companion mode it sits abo
 Copyright © 2026 [ccjakje](https://github.com/ccjakje), original author of WinRust.
 
 [GNU GPL version 3 only](LICENSE). Keep copyright and license notices when redistributing. See the license for source distribution requirements. Windows and application icons are loaded locally and remain the property of their respective owners.
+
+## Shell integration
+
+Files registers its current filesystem folder with IShellWindows for Show in folder requests. In standalone mode WinRust also registers Desktop, Downloads, Documents, Pictures, Music and Videos. A selection request activates Files and selects one item. Other folders, virtual locations, multi-selection and apps that launch explorer.exe directly may behave differently. Registration depends on the system ShellWindows COM service. Companion mode leaves Windows folder associations untouched.
+
+The COM adapter in src/shellwin.rs is adapted from [HuhDept/WinRust](https://github.com/HuhDept/WinRust/blob/300ecd277d95cbd7da37a56964baec034501242f/plugins/rust-explorer/src/shellwin.rs). See [third-party notices](THIRD-PARTY-NOTICES.txt).

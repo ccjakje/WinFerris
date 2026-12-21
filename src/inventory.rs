@@ -1,4 +1,5 @@
 use super::*;
+mod extra;
 pub mod service;
 mod startup_data;
 use std::collections::HashMap;
@@ -8,6 +9,7 @@ use windows_sys::Win32::{
 };
 #[derive(Default, Clone)]
 pub struct Item {
+    pub task: Option<String>,
     pub package: Option<String>,
     pub can_stop: bool,
     pub approval: Option<(String, bool)>,
@@ -282,6 +284,7 @@ pub fn services() -> Vec<Item> {
                     .and_then(|(_, v)| v.split_whitespace().next())
                     .unwrap_or("");
                 rows.push(Item {
+                    task: None,
                     package: None,
                     can_stop: e.ServiceStatusProcess.dwControlsAccepted & SERVICE_ACCEPT_STOP != 0,
                     approval: None,
@@ -327,6 +330,7 @@ fn startup_entries(mut collect: impl FnMut(&str, &str, bool)) -> Vec<Item> {
                 }
                 let publisher = version(&path).1;
                 rows.push(Item {
+                    task: None,
                     package: None,
                     can_stop: false,
                     approval: Some((approval, root == HKEY_LOCAL_MACHINE)),
@@ -610,6 +614,12 @@ fn logon_commands() {
 
 impl Item {
     pub fn key(&self) -> String {
+        if let Some(task) = &self.task {
+            return format!("task:{task}");
+        }
+        if self.columns.get(4).is_some_and(|x| x == "Service") {
+            return format!("service:{}", self.columns[0]);
+        }
         if let Some(key) = &self.package {
             return key.clone();
         }
@@ -619,6 +629,9 @@ impl Item {
         }
     }
     pub fn set_enabled(&self, enable: bool) -> Result<(), String> {
+        if let Some(path) = &self.task {
+            return extra::toggle(path, enable);
+        }
         if let Some(key) = &self.package {
             return startup_data::toggle(key, enable);
         }

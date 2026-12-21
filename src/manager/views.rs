@@ -639,13 +639,13 @@ fn inventory_page(c: &mut Canvas, m: &super::Manager, l: i32) {
                 WHITE,
             )
         }
-        let widths = [215, 150, 100, 102];
+        let widths = [215, 150, 106, 110, 122];
         heading(
             c,
             l,
             135,
             &widths,
-            &["Name", "Publisher", "Status", "Startup impact"],
+            &["Name", "Publisher", "Status", "Startup impact", "Source"],
             32,
         );
         (168, 28, widths.to_vec())

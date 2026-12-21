@@ -248,6 +248,23 @@ pub(super) fn enrich(mut rows: Vec<Item>) -> Vec<Item> {
     let scores = impacts();
     rows.extend(packages());
     for r in &mut rows {
+        r.columns.push(
+            if r.package.is_some() {
+                "Package"
+            } else if r
+                .approval
+                .as_ref()
+                .is_some_and(|(key, _)| key.ends_with("StartupFolder"))
+            {
+                "Startup folder"
+            } else {
+                "Registry"
+            }
+            .into(),
+        );
+    }
+    extra::append(&mut rows);
+    for r in &mut rows {
         if r.path.to_ascii_lowercase().ends_with(".lnk")
             && let Some(target) = dock::target(&r.path)
         {
@@ -268,7 +285,7 @@ pub(super) fn enrich(mut rows: Vec<Item>) -> Vec<Item> {
     }
     rows.sort_by_cached_key(|r| {
         (
-            !r.columns[2].starts_with("Enabled"),
+            !(r.columns[2].starts_with("Enabled") || r.columns[2].starts_with("Auto")),
             r.columns[0].to_lowercase(),
         )
     });
@@ -290,6 +307,12 @@ fn inspect_startup() {
     }
     let start = std::time::Instant::now();
     let rows = startup();
+    for source in ["Service", "Scheduled task"] {
+        println!(
+            "{source}: {}",
+            rows.iter().filter(|r| r.columns[4] == source).count()
+        );
+    }
     println!(
         "{} packages, {} measured in {:?}",
         rows.iter().filter(|r| r.package.is_some()).count(),

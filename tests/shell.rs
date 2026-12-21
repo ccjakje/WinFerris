@@ -162,7 +162,7 @@ fn standalone() {
         PostMessageW(bar, WM_RBUTTONUP, 0, 0);
         let menu = wait("WinRust Menu");
         std::thread::sleep(Duration::from_millis(150));
-        PostMessageW(menu, WM_LBUTTONDOWN, 0, (59 << 16) | 60);
+        PostMessageW(menu, WM_LBUTTONDOWN, 0, (164 << 16) | 60);
         let manager = wait("WinRust Task Manager");
         for window in [files, manager] {
             let mut bounds = RECT::default();
@@ -340,6 +340,16 @@ fn standalone() {
         // to WinRust on this private desktop, without starting an Explorer shell.
         std::thread::sleep(Duration::from_millis(100));
         PostMessageW(files, WM_SYSKEYDOWN, 13, 0);
+        let mut preview = false;
+        for _ in 0..40 {
+            let view = FindWindowW(null(), wide("WinRust Properties").as_ptr());
+            if !view.is_null() && IsWindowVisible(view) != 0 {
+                preview = true;
+                PostMessageW(view, WM_KEYDOWN, 13, 0);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let mut properties = false;
         for _ in 0..40 {
             let dialog = FindWindowW(wide("#32770").as_ptr(), null());
@@ -363,6 +373,7 @@ fn standalone() {
         CloseHandle(info.hProcess);
         assert_ne!(SetThreadDesktop(old), 0);
         CloseDesktop(desk);
+        assert!(preview, "Missing acrylic properties view");
         assert!(properties, "Missing in-process Properties dialog");
         assert!(native, "Windows folder context menu did not appear");
     }

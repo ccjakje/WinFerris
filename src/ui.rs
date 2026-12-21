@@ -8,6 +8,7 @@ pub fn render(c: &mut Canvas, k: usize, s: &State) {
         if s.muted { "\u{e74f}" } else { "\u{e767}" },
     ];
     match k {
+        PROPERTIES => s.details.draw(c),
         NOTICE => tray::render_notice(c),
         SURFACE => {
             let (pitch, rows, capacity) = desktop_grid(s, w, h);
