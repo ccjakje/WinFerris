@@ -336,6 +336,25 @@ fn standalone() {
             std::thread::sleep(Duration::from_millis(40));
         }
         PostMessageW(files, WM_CANCELMODE, 0, 0);
+        // Invoke Properties on the same folder and verify that the dialog belongs
+        // to WinRust on this private desktop, without starting an Explorer shell.
+        std::thread::sleep(Duration::from_millis(100));
+        PostMessageW(files, WM_SYSKEYDOWN, 13, 0);
+        let mut properties = false;
+        for _ in 0..40 {
+            let dialog = FindWindowW(wide("#32770").as_ptr(), null());
+            let mut pid = 0;
+            if !dialog.is_null() && IsWindowVisible(dialog) != 0 {
+                GetWindowThreadProcessId(dialog, &mut pid);
+                if pid == info.dwProcessId {
+                    println!("Properties hosted in WinRust PID {pid}");
+                    properties = true;
+                    PostMessageW(dialog, WM_CLOSE, 0, 0);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(35));
+        }
         PostMessageW(bar, WM_CLOSE, 0, 0);
         assert_eq!(WaitForSingleObject(info.hProcess, 10000), WAIT_OBJECT_0);
         let mut code = 0;
@@ -344,6 +363,7 @@ fn standalone() {
         CloseHandle(info.hProcess);
         assert_ne!(SetThreadDesktop(old), 0);
         CloseDesktop(desk);
+        assert!(properties, "Missing in-process Properties dialog");
         assert!(native, "Windows folder context menu did not appear");
     }
 }

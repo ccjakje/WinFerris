@@ -106,6 +106,7 @@ enum Action {
     TaskProps(String),
     TaskCopy(String),
     TaskRefresh,
+    Service(String, inventory::service::Operation),
     EngineMenu(usize),
     EngineChoice(usize, String),
     Desktop,
@@ -563,7 +564,8 @@ fn action(k: usize, a: Action, x: i32) {
             TaskDetails(pid, t) => state(|s| s.manager.details(pid, t)),
             EngineMenu(i) => manager::context::show(Some(EngineMenu(i))),
             EngineChoice(i, name) => state(|s| s.manager.engine_slots[i] = Some(name)),
-            TaskRefresh => state(|s| s.manager.update()),
+            Service(name, op) => inventory::service::request(h, name, op),
+            TaskRefresh => state(|s| s.manager.refresh()),
             TaskPath(p) => {
                 state(|s| s.selected = p);
                 action(FILES, Reveal, 0);
@@ -1130,7 +1132,7 @@ fn input(k: usize, msg: &MSG) {
                     }
                 }
                 VK_F5 if k == MANAGER => {
-                    state(|s| s.manager.update());
+                    state(|s| s.manager.refresh());
                     redraw(h);
                 }
                 VK_F5 if k == MENU && state(|s| !s.dir.is_empty() && s.selected == s.dir) => {
@@ -1273,6 +1275,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                         });
                     }
                     return 0;
+                }
+                WM_XBUTTONDOWN | WM_XBUTTONDBLCLK if k == FILES => {
+                    match (w >> 16) as u16 {
+                        XBUTTON1 => action(k, Action::Back, 0),
+                        XBUTTON2 => action(k, Action::Forward, 0),
+                        _ => return DefWindowProcW(h, m, w, l),
+                    }
+                    return 1;
                 }
                 WM_NCLBUTTONDOWN if resize::begin(h, w as u32, l) => return 0,
                 WM_MOUSEMOVE if resize::drag(h, l) => return 0,
@@ -1450,6 +1460,24 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_ACTIVATE if w & 65535 == 0 && (START..=MENU).contains(&k) => {
                 ShowWindow(h, SW_HIDE);
+                0
+            }
+            n if n == WM_APP + 15 && k == MANAGER => {
+                STATE.with(|slot| {
+                    if let Ok(mut s) = slot.try_borrow_mut() {
+                        s.manager.poll_startup();
+                        redraw(h);
+                    }
+                });
+                0
+            }
+            n if n == WM_APP + 14 && k == MANAGER => {
+                state(|s| {
+                    if s.manager.page == 6 {
+                        s.manager.update()
+                    }
+                });
+                redraw(h);
                 0
             }
             WM_TIMER if k == MANAGER => {
@@ -1667,9 +1695,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
     }
 }
-// This optional composition API is available on some Windows builds only.
-// Resolve dynamically so the documented system backdrop remains a fallback.
-unsafe fn set_blur(h: HWND, enabled: bool) -> bool {
+// Use the system backdrop on resizable windows. Legacy blur is reserved for
+// popups and systems without transient backdrops.
+unsafe fn enable_blur(h: HWND) -> bool {
     unsafe {
         #[repr(C)]
         struct Accent {
@@ -1691,7 +1719,7 @@ unsafe fn set_blur(h: HWND, enabled: bool) -> bool {
         };
         let apply: unsafe extern "system" fn(HWND, *mut Data) -> i32 = std::mem::transmute(proc);
         let mut policy = Accent {
-            state: if enabled { 3 } else { 0 },
+            state: 3,
             flags: 0,
             color: 0,
             animation: 0,
@@ -1722,7 +1750,11 @@ fn setup_window(h: HWND, k: usize) -> bool {
                 cyBottomHeight: -1,
             },
         ) >= 0
-            && (set_blur(h, true) || attr(DWMWA_SYSTEMBACKDROP_TYPE, 3) >= 0)
+            && if matches!(k, FILES | MANAGER) {
+                attr(DWMWA_SYSTEMBACKDROP_TYPE, 3) >= 0 || enable_blur(h)
+            } else {
+                enable_blur(h) || attr(DWMWA_SYSTEMBACKDROP_TYPE, 3) >= 0
+            }
     }
 }
 fn area(m: HMONITOR) -> RECT {
@@ -1825,6 +1857,10 @@ fn sync_monitors() {
     }
 }
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--service-action") {
+        inventory::service::helper();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--register-test-identity") {
         unsafe {
             if CoInitializeEx(null(), COINIT_MULTITHREADED as u32) < 0 {
@@ -2012,6 +2048,9 @@ fn main() {
             };
             state(|s| {
                 s.win[k] = h;
+                if k == MANAGER {
+                    s.manager.owner = h as usize;
+                }
                 s.glass[k] = glass
             });
             if k == DOCK || k == TRAY {

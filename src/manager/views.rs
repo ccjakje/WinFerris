@@ -53,12 +53,28 @@ fn toolbar(c: &mut Canvas, m: &super::Manager) {
             Some(Run("ms-settings:otherusers".into())),
         ),
         5 => button("End task", "\u{e711}", 94, m.choice().map(|_| CloseApp)),
-        6 => button(
-            "Open Services",
-            "\u{e8a7}",
-            132,
-            Some(Run(format!(r"{}\services.msc", known(&FOLDERID_System)))),
-        ),
+        6 => {
+            button(
+                "Open Services",
+                "\u{e8a7}",
+                132,
+                Some(Run(format!(r"{}\services.msc", known(&FOLDERID_System)))),
+            );
+            for op in inventory::service::OPS.into_iter().rev() {
+                button(
+                    op.label(),
+                    op.glyph(),
+                    if op == inventory::service::Operation::Restart {
+                        86
+                    } else {
+                        68
+                    },
+                    m.picked()
+                        .filter(|r| op.allowed(r))
+                        .map(|r| Service(r.columns[0].clone(), op)),
+                );
+            }
+        }
         _ => {}
     }
     button("Run new task", "\u{e710}", 120, Some(RunTask));
@@ -654,7 +670,17 @@ fn inventory_page(c: &mut Canvas, m: &super::Manager, l: i32) {
     let first = m.offset.min(rows.len().saturating_sub(limit));
     scroll(c, rows.len(), limit, first, y);
     if rows.is_empty() {
-        c.text(R(l, y, c.w - l, 32), "No data available", 12, MUTED, true)
+        c.text(
+            R(l, y, c.w - l, 32),
+            if startup && m.pending_startup.is_some() {
+                "Loading startup apps…"
+            } else {
+                "No data available"
+            },
+            12,
+            MUTED,
+            true,
+        )
     }
     for (i, r) in rows.into_iter().skip(first).take(limit).enumerate() {
         let yy = y + i as i32 * step;

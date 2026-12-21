@@ -718,7 +718,7 @@ unsafe fn render(
             let progress = s.motion[k].map_or(1., |t| {
                 1. - (1. - (t.elapsed().as_secs_f32() / 0.145).min(1.)).powi(3)
             });
-            let opacity = if snapshot || !s.glass[k] {
+            let opacity = if !s.glass[k] {
                 1.
             } else {
                 s.bar.alpha() as f32 / 100.

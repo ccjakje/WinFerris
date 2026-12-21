@@ -62,11 +62,13 @@ impl super::Manager {
                 if let Some(r) = self.picked() {
                     if self.page == 3 {
                         let enabled = r.columns[2] == "Enabled";
-                        v.push((
-                            if enabled { "\u{e711}" } else { "\u{e73e}" },
-                            if enabled { "Disable" } else { "Enable" },
-                            Startup(!enabled),
-                        ));
+                        if matches!(r.columns[2].as_str(), "Enabled" | "Disabled") {
+                            v.push((
+                                if enabled { "\u{e711}" } else { "\u{e73e}" },
+                                if enabled { "Disable" } else { "Enable" },
+                                Startup(!enabled),
+                            ));
+                        }
                         path = r.path.clone();
                         v.push((
                             "\u{e713}",
@@ -74,6 +76,11 @@ impl super::Manager {
                             Run("ms-settings:startupapps".into()),
                         ));
                     } else {
+                        for op in inventory::service::OPS {
+                            if op.allowed(r) {
+                                v.push((op.glyph(), op.label(), Service(r.columns[0].clone(), op)));
+                            }
+                        }
                         if let Ok(pid) = r.columns[1].parse::<u32>()
                             && let Some(proc) = self.rows.iter().find(|p| p.pid == pid)
                         {
@@ -169,7 +176,7 @@ pub fn set_startup(owner: HWND, enable: bool) {
     if let Err(e) = item.set_enabled(enable) {
         filemenu::error(owner, &e);
     }
-    state(|s| s.manager.items = inventory::startup());
+    state(|s| s.manager.load_startup());
 }
 
 #[test]
@@ -182,7 +189,7 @@ fn startup_menu_uses_selected_record() {
         m.items.push(inventory::Item {
             columns: vec!["same".into(), String::new(), status.into(), String::new()],
             approval: Some((group.into(), false)),
-            path: String::new(),
+            ..Default::default()
         });
     }
     for i in 0..2 {

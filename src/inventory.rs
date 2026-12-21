@@ -1,4 +1,6 @@
 use super::*;
+pub mod service;
+mod startup_data;
 use std::collections::HashMap;
 use windows_sys::Win32::{
     Security::*,
@@ -6,6 +8,8 @@ use windows_sys::Win32::{
 };
 #[derive(Default, Clone)]
 pub struct Item {
+    pub package: Option<String>,
+    pub can_stop: bool,
     pub approval: Option<(String, bool)>,
     pub columns: Vec<String>,
     pub path: String,
@@ -278,6 +282,8 @@ pub fn services() -> Vec<Item> {
                     .and_then(|(_, v)| v.split_whitespace().next())
                     .unwrap_or("");
                 rows.push(Item {
+                    package: None,
+                    can_stop: e.ServiceStatusProcess.dwControlsAccepted & SERVICE_ACCEPT_STOP != 0,
                     approval: None,
                     columns: vec![
                         name,
@@ -303,7 +309,7 @@ pub fn services() -> Vec<Item> {
     }
 }
 pub fn startup() -> Vec<Item> {
-    startup_entries(|_, _, _| {})
+    startup_data::enrich(startup_entries(|_, _, _| {}))
 }
 fn startup_entries(mut collect: impl FnMut(&str, &str, bool)) -> Vec<Item> {
     unsafe {
@@ -321,6 +327,8 @@ fn startup_entries(mut collect: impl FnMut(&str, &str, bool)) -> Vec<Item> {
                 }
                 let publisher = version(&path).1;
                 rows.push(Item {
+                    package: None,
+                    can_stop: false,
                     approval: Some((approval, root == HKEY_LOCAL_MACHINE)),
                     columns: vec![
                         name,
@@ -360,6 +368,9 @@ fn startup_entries(mut collect: impl FnMut(&str, &str, bool)) -> Vec<Item> {
                     }
                     let name = string(&name);
                     let command = reg(root, run, &name);
+                    if command.trim().is_empty() {
+                        continue;
+                    }
                     let (path, args) = split_run(&command).unwrap_or_default();
                     let path = resolve_run(path).unwrap_or_else(|| "stock:2".into());
                     add(name, path, group, args);
@@ -599,12 +610,18 @@ fn logon_commands() {
 
 impl Item {
     pub fn key(&self) -> String {
+        if let Some(key) = &self.package {
+            return key.clone();
+        }
         match &self.approval {
             Some((group, machine)) => format!("{machine}:{group}:{}", self.columns[0]),
             None => self.columns[0].clone(),
         }
     }
     pub fn set_enabled(&self, enable: bool) -> Result<(), String> {
+        if let Some(key) = &self.package {
+            return startup_data::toggle(key, enable);
+        }
         let (key, machine) = self.approval.as_ref().ok_or("Not a startup item")?;
         let name = &self.columns[0];
         let machine_off =
@@ -616,7 +633,7 @@ impl Item {
             );
         }
         if *machine
-            && startup().iter().any(|r| {
+            && startup_entries(|_, _, _| {}).iter().any(|r| {
                 r.approval.as_ref().is_some_and(|(k, m)| !m && k == key)
                     && r.columns[0].eq_ignore_ascii_case(name)
             })

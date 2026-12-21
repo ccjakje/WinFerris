@@ -13,6 +13,9 @@ pub struct Manager {
     pub expanded: Option<u32>,
     pub pick: String,
     items: Vec<inventory::Item>,
+    pub owner: usize,
+    pending_startup: Option<std::sync::mpsc::Receiver<Vec<inventory::Item>>>,
+    last_startup: Option<std::time::Instant>,
     started: String,
     ram_bytes: (u64, u64),
     pub collapsed: bool,
@@ -75,8 +78,43 @@ pub fn executable() -> String {
     format!(r"{}\Taskmgr.exe", known(&FOLDERID_System))
 }
 impl Manager {
+    pub fn refresh(&mut self) {
+        if self.page == 3 {
+            self.load_startup();
+        } else {
+            self.update();
+        }
+    }
+    fn load_startup(&mut self) {
+        let owner = self.owner;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_startup = Some(rx);
+        self.last_startup = Some(std::time::Instant::now());
+        std::thread::spawn(move || unsafe {
+            let init = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+            let result = inventory::startup();
+            if init >= 0 {
+                CoUninitialize();
+            }
+            if tx.send(result).is_ok() && owner != 0 {
+                PostMessageW(owner as HWND, WM_APP + 15, 0, 0);
+            }
+        });
+    }
+    pub fn poll_startup(&mut self) {
+        if let Some(rx) = &self.pending_startup {
+            match rx.try_recv() {
+                Ok(items) if self.page == 3 => self.items = items,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                _ => {}
+            }
+            self.pending_startup = None;
+        }
+    }
     pub fn section(&mut self, i: usize) {
         if i != self.page {
+            self.items.clear();
+            self.pending_startup = None;
             self.query.clear();
             self.pick.clear();
             self.sort = 0;
@@ -85,7 +123,7 @@ impl Manager {
         }
         self.page = i;
         if i == 3 {
-            self.items = inventory::startup()
+            self.load_startup()
         }
         if i == 6 {
             self.items = inventory::services()
@@ -101,6 +139,8 @@ impl Manager {
         self.started = format!("{d} {t}")
     }
     pub fn stop(&mut self) {
+        self.last_startup = None;
+        self.pending_startup = None;
         self.sampler = None;
         self.remote = None;
         self.frame = Default::default();
@@ -125,7 +165,14 @@ impl Manager {
                 self.clear_history();
             }
             if self.page == 3 {
-                self.items = inventory::startup();
+                self.poll_startup();
+                if self.pending_startup.is_none()
+                    && self
+                        .last_startup
+                        .is_none_or(|t| t.elapsed().as_secs() >= 10)
+                {
+                    self.load_startup();
+                }
             }
             if self.page == 6 {
                 self.items = inventory::services();
