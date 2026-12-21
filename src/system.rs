@@ -218,14 +218,31 @@ pub fn folder_name(dir: &str) -> String {
         .unwrap_or(dir)
         .into()
 }
-pub fn folder_icons(h: HWND, path: Option<&str>) {
-    for (kind, small) in [(ICON_SMALL, true), (ICON_BIG, false)] {
-        let icon = path.map_or(null_mut(), |p| icon_handle(p, small));
-        unsafe {
+pub fn folder_caption(h: HWND, info: Option<(&str, &str)>) {
+    let icons = [(ICON_SMALL, true), (ICON_BIG, false)].map(|(kind, small)| {
+        (
+            kind,
+            info.map_or(null_mut(), |(_, path)| icon_handle(path, small)),
+        )
+    });
+    unsafe {
+        // Batch USER32 caption updates after resolving the icons. Re-enabling
+        // redraw on a hidden window would also make it visible.
+        let visible = IsWindowVisible(h) != 0;
+        if visible {
+            SendMessageW(h, WM_SETREDRAW, 0, 0);
+        }
+        if let Some((title, _)) = info {
+            SetWindowTextW(h, wide(title).as_ptr());
+        }
+        for (kind, icon) in icons {
             let old = SendMessageW(h, WM_SETICON, kind as usize, icon as isize) as HICON;
             if !old.is_null() && old != icon {
                 DestroyIcon(old);
             }
+        }
+        if visible {
+            SendMessageW(h, WM_SETREDRAW, 1, 0);
         }
     }
 }

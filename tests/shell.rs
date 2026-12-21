@@ -399,6 +399,13 @@ fn standalone() {
             let name = String::from_utf16_lossy(&title[..n]);
             assert_eq!(name == "This PC", home, "Folder title {name}");
             assert_ne!(SendMessageW(files, WM_GETICON, ICON_SMALL as usize, 0), 0);
+            assert_ne!(IsWindowVisible(files), 0);
+            let mut bounds = RECT::default();
+            let mut client = RECT::default();
+            GetWindowRect(files, &mut bounds);
+            GetClientRect(files, &mut client);
+            assert_eq!(client.bottom, bounds.bottom - bounds.top);
+            assert_eq!(client.right, bounds.right - bounds.left);
             println!("Folder {name}");
         }
         PostMessageW(bar, WM_CLOSE, 0, 0);

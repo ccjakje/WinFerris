@@ -71,6 +71,7 @@ fn config() -> std::path::PathBuf {
 #[derive(Default)]
 pub struct Dock {
     pub groups: Vec<Group>,
+    widths: Vec<i32>,
     pub active: HWND,
     pub opacity: u8,
     pub size: usize,
@@ -186,31 +187,47 @@ impl Dock {
     pub fn reserved(&self) -> i32 {
         self.pixels() + if self.floating { 20 } else { 0 }
     }
-    pub fn width(&self) -> i32 {
-        if self.labels {
-            164
-        } else {
-            [46, 38, 54][self.size]
-        }
-    }
-    pub fn slots(&self, w: i32) -> usize {
-        ((w - 158
+    fn budget(&self, w: i32) -> i32 {
+        (w - 158
             - if self.floating {
                 0
             } else {
                 207 + self.tray_width
             })
-            / self.width())
-        .max(1) as usize
+        .max(0)
+    }
+    pub fn span(&self, w: i32) -> i32 {
+        158 + self.widths.iter().sum::<i32>().min(self.budget(w))
+    }
+    pub fn last_offset(&self, w: i32) -> usize {
+        let mut space = self.budget(w);
+        let count = self
+            .widths
+            .iter()
+            .rev()
+            .take_while(|&&width| {
+                space -= width;
+                space >= 0
+            })
+            .count();
+        self.widths.len().saturating_sub(count.max(1))
     }
     pub fn origin(&self, w: i32) -> i32 {
         if self.floating {
             return 0;
         }
-        let length = 158 + self.width() * self.groups.len().min(self.slots(w)) as i32;
+        let length = self.span(w);
         ((w - length) / 2)
             .min(w - 207 - self.tray_width - length)
             .max(0)
+    }
+    fn tile_width(&self, group: &Group) -> i32 {
+        if self.labels
+            && let Some(win) = group.windows.first()
+        {
+            return (draw::label_width(&win.title) + 52).clamp(64, 164);
+        }
+        [46, 38, 54][self.size]
     }
     pub fn update(&mut self, files: HWND, manager: HWND) -> bool {
         let mut groups = self.pins.clone();
@@ -271,7 +288,11 @@ impl Dock {
                 .unwrap_or(usize::MAX)
         });
         let active = unsafe { GetForegroundWindow() };
-        let changed = self.groups != groups || active != self.active;
+        let changed =
+            self.groups != groups || active != self.active || self.widths.len() != groups.len();
+        if changed {
+            self.widths = groups.iter().map(|g| self.tile_width(g)).collect();
+        }
         self.groups = groups;
         self.active = active;
         changed
@@ -345,15 +366,11 @@ pub fn tick() {
                 d.stamp = next;
             }
         }
-        let count = d.groups.len();
+        let previous = d.widths.iter().sum::<i32>();
         let changed = d.update(s.win[FILES], s.win[MANAGER]);
-        s.dock_offset = s.dock_offset.min(
-            d.groups
-                .len()
-                .saturating_sub(d.slots(bounds.right - bounds.left)),
-        );
+        s.dock_offset = s.dock_offset.min(d.last_offset(bounds.right - bounds.left));
         (
-            count != d.groups.len(),
+            d.floating && previous != d.widths.iter().sum::<i32>(),
             refresh,
             s.win[DOCK],
             if changed {
@@ -480,15 +497,19 @@ pub fn menu(c: &mut Canvas, items: &[Item], offset: usize) {
 }
 pub fn render(c: &mut Canvas, s: &State) {
     let d = &s.bar;
-    let width = d.width();
-    for (j, g) in d
-        .groups
-        .iter()
-        .skip(s.dock_offset)
-        .take(d.slots(c.w))
-        .enumerate()
-    {
-        let x = d.origin(c.w) + 148 + j as i32 * width;
+    let mut x = d.origin(c.w) + 148;
+    let mut remaining = d.budget(c.w);
+    let offset = s.dock_offset.min(d.last_offset(c.w));
+    for (j, (g, &width)) in d.groups.iter().zip(&d.widths).enumerate().skip(offset) {
+        if remaining < width && j != offset {
+            break;
+        }
+        let width = width.min(remaining);
+        if width < 36 {
+            break;
+        }
+        remaining -= width;
+        let label = g.windows.first().filter(|_| d.labels);
         let cy = c.h / 2;
         let r = R(x, 2, width - 4, c.h - 5);
         let active = g.windows.iter().any(|w| w.h == d.active);
@@ -503,7 +524,7 @@ pub fn render(c: &mut Canvas, s: &State) {
                 2,
             );
         }
-        c.hit(r, Action::DockItem(j + s.dock_offset));
+        c.hit(r, Action::DockItem(j));
         let dy = if r.contains(c.mouse.0, c.mouse.1) {
             (c.progress * 2.).round() as i32
         } else {
@@ -511,20 +532,19 @@ pub fn render(c: &mut Canvas, s: &State) {
         };
         let n = ([24, 20, 30][d.size] + 2 * dy).min(c.h - 10);
         c.icon(
-            x + (if d.labels { 42 } else { r.2 } - n) / 2,
+            x + (if label.is_some() { 40 } else { r.2 } - n) / 2,
             cy - n / 2 - dy,
             n,
-            &g.pin.icon,
+            if g.windows.first().is_some_and(|win| win.h == s.win[FILES]) {
+                &s.folder_icon
+            } else {
+                &g.pin.icon
+            },
         );
-        if d.labels {
-            c.text(
-                R(x + 43, 0, width - 54, c.h),
-                g.windows.first().map_or(&g.pin.name, |w| &w.title),
-                12,
-                WHITE,
-                false,
-            );
+        if let Some(win) = label {
+            c.text(R(x + 39, 0, width - 49, c.h), &win.title, 12, WHITE, false);
         }
+        x += width;
     }
 }
 pub fn launcher(g: &Group) -> Action {
@@ -740,6 +760,7 @@ pub fn change(option: usize, pin: Option<(String, bool)>) {
                 _ => d.height = (d.height + 1) % 4,
             }
         }
+        d.widths.clear();
         d.save(s.win[DOCK]);
         for h in s.win {
             redraw(h);
@@ -1020,5 +1041,45 @@ pub fn arrange(mode: u8) {
                 null(),
             );
         }
+    }
+}
+
+#[test]
+fn label_sizes() {
+    unsafe {
+        CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+    }
+    let mut bar = Dock {
+        labels: true,
+        ..Default::default()
+    };
+    let mut g = Group {
+        pin: Pin::new("Files".into(), "explorer.exe".into()),
+        exe: String::new(),
+        windows: vec![],
+        pinned: true,
+    };
+    assert_eq!(bar.tile_width(&g), 46);
+    g.windows.push(Window {
+        h: null_mut(),
+        pid: 0,
+        title: "This PC".into(),
+    });
+    let short = bar.tile_width(&g);
+    assert!((78..100).contains(&short));
+    g.windows[0].title = "Downloads".into();
+    let medium = bar.tile_width(&g);
+    assert!(medium > short);
+    g.windows[0].title = "very long title ".repeat(20);
+    assert_eq!(bar.tile_width(&g), 164);
+    bar.widths = vec![short, medium, 164];
+    assert_eq!(bar.last_offset(365 + medium + 164), 1);
+    assert_eq!(bar.last_offset(365 + short + medium + 164), 0);
+    bar.floating = true;
+    assert_eq!(bar.span(1920), 158 + short + medium + 164);
+    println!("This PC: {} px, Downloads: {} px", short - 4, medium - 4);
+    draw::shutdown();
+    unsafe {
+        CoUninitialize();
     }
 }

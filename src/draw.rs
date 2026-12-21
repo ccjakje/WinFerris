@@ -466,6 +466,24 @@ impl Canvas<'_> {
         }
     }
 }
+pub fn label_width(text: &str) -> i32 {
+    GPU.with(|cell| unsafe {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Renderer::new().ok();
+        }
+        let g = slot.as_ref()?;
+        let font = g.font(false, false, 12).ok()?;
+        let layout = g
+            .write
+            .CreateTextLayout(&text.encode_utf16().collect::<Vec<_>>(), &font, 4096., 32.)
+            .ok()?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        layout.GetMetrics(&mut metrics).ok()?;
+        Some(metrics.width.ceil() as i32)
+    })
+    .unwrap_or(110)
+}
 pub fn clear_tray() {
     GPU.with(|cell| {
         if let Ok(slot) = cell.try_borrow()

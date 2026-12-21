@@ -353,7 +353,7 @@ fn layout_on(r: RECT) -> [R; COUNT] {
     let mw = (w - 24).min(1280);
     let mh = (h - 96).min(1000);
     let sh = (h - 108).min(666);
-    let dw = state(|s| 158 + s.bar.width() * s.bar.groups.len().min(s.bar.slots(w)) as i32);
+    let dw = state(|s| s.bar.span(w));
     let (floating, bh) = state(|s| (s.bar.floating, s.bar.pixels()));
     let taskbar = if floating {
         R(center - dw / 2, r.bottom - bh - 12, dw, bh)
@@ -1012,11 +1012,12 @@ fn input(k: usize, msg: &MSG) {
                         for &(other, _) in &s.bar.mirrors {
                             redraw(other);
                         }
-                        s.dock_offset = s.dock_offset.saturating_add_signed(d.signum()).min(
-                            s.bar.groups.len().saturating_sub(
-                                s.bar.slots(pointer_area().right - pointer_area().left),
-                            ),
-                        );
+                        let mut rect = RECT::default();
+                        GetClientRect(h, &mut rect);
+                        s.dock_offset = s
+                            .dock_offset
+                            .saturating_add_signed(d.signum())
+                            .min(s.bar.last_offset(rect.right));
                     } else if k == START {
                         let mut r = RECT::default();
                         GetClientRect(h, &mut r);
@@ -1432,8 +1433,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 } else {
                     &dir
                 };
-                SetWindowTextW(h, wide(&title).as_ptr());
-                folder_icons(h, Some(icon));
+                folder_caption(h, Some((&title, icon)));
+                let bar = state(|s| s.win[DOCK]);
+                if !bar.is_null() {
+                    PostMessageW(bar, WM_TIMER, 24, 0);
+                }
                 state(|s| {
                     s.folder_title = title;
                     s.folder_icon = icon.to_string()
@@ -2330,7 +2334,7 @@ fn main() {
         if !tray_host.is_null() {
             DestroyWindow(tray_host);
         }
-        folder_icons(files, None);
+        folder_caption(files, None);
         shellwin::revoke();
         spaces::restore_all();
         drop(hook);
