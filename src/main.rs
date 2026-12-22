@@ -1261,10 +1261,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         if matches!(k, FILES | MANAGER) && GetWindowLongW(h, GWL_STYLE) as u32 & WS_MAXIMIZEBOX != 0
         {
             match m {
-                // The whole window is client area. Do not have USER32 copy the old
-                // pixels on a resize, the renderer already supplies the complete frame.
-                WM_NCACTIVATE => return 1,
+                // Let DWM track activation for acrylic. -1 suppresses native frame painting.
+                WM_NCACTIVATE => return DefWindowProcW(h, m, w, -1),
                 WM_NCPAINT | 0x00AE | 0x00AF => return 0,
+                // The renderer supplies the complete frame on resize.
                 WM_NCCALCSIZE => {
                     return if w != 0 && resize::active() == Some(h) {
                         WVR_REDRAW as isize

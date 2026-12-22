@@ -2,7 +2,7 @@
 
 A Windows 11 companion shell by [ccjakje](https://github.com/ccjakje), written in Rust with Win32, Direct2D and DirectWrite.
 
-**0.13.0 · experimental** &nbsp; [Build](#build) · [Controls](#controls) · [Windows pins](#windows-pins) · [Task Manager](#task-manager) · [Contributing](CONTRIBUTING.md)
+**0.13.0 · experimental** · [Readiness audit](AUDIT.md) &nbsp; [Build](#build) · [Controls](#controls) · [Windows pins](#windows-pins) · [Task Manager](#task-manager) · [Contributing](CONTRIBUTING.md)
 
 Run WinFerris alongside Explorer by default. An optional per-user installer supports an experimental sign-in shell. Keep a working copy of Setup and try companion mode first.
 
@@ -14,7 +14,7 @@ Build the installer with `.\installer\build.ps1` from PowerShell in the reposito
 
 - **Install or update** writes to `%LOCALAPPDATA%\Programs\WinFerris` without changing the sign-in shell. **Run alongside Explorer** also starts the app. Use this once before switching so Start can cache your pins.
 - **Use WinFerris at next sign-in** enables the Windows [Custom User Interface policy](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-admx-winlogon#customshell) for the current account after confirmation. Windows Home is excluded. Managed devices may block the setting. The installer refuses to overwrite a different shell policy. Elevation, when requested, must use the same account.
-- **Restore Windows Explorer at next sign-in** removes only WinFerris's own policy. Run Setup again or open **Manage sign-in shell** on the standalone taskbar. Save your work and sign out and back in to apply the change. Restore before deleting any installed files.
+- **Restore Windows Explorer at next sign-in** removes only WinFerris's own policy. Run Setup again or open **Properties → Manage sign-in shell** on the standalone taskbar. Save your work and sign out and back in to apply the change. Restore before deleting any installed files.
 - If the UI fails, press **Ctrl+Shift+Esc**, select **Run new task** and run `%LOCALAPPDATA%\Programs\WinFerris\WinFerris-Setup.exe`. Select **Restore Windows Explorer at next sign-in**. Run `explorer.exe` for the current session. A one-session return does not reset the policy.
 
 ## Build
@@ -28,7 +28,7 @@ cargo build --release --locked
 .\target\release\winferris.exe
 ```
 
-Run it as a standard user. To exit, right-click empty taskbar space or the clock and choose **Exit WinFerris**. The red button only hides the current window.
+Run it as a standard user. To exit, right-click empty taskbar space and choose **Properties → Exit WinFerris**. The red button only hides the current window.
 
 ## Controls
 
@@ -44,7 +44,7 @@ Run it as a standard user. To exit, right-click empty taskbar space or the clock
 
 ## Taskbar and appearance
 
-Right-click empty taskbar space and choose **Appearance**. Click a row to cycle its value. Changes apply immediately and are stored in `%LOCALAPPDATA%\WinFerris\dock.txt` with your local pin overrides.
+Right-click empty taskbar space and choose **WinFerris Settings**. Click a row to cycle its value. Changes apply immediately and are stored in `%LOCALAPPDATA%\WinFerris\dock.txt` with your local pin overrides.
 
 | Setting | Default | Other options |
 | --- | --- | --- |
