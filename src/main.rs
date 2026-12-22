@@ -1261,8 +1261,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         if matches!(k, FILES | MANAGER) && GetWindowLongW(h, GWL_STYLE) as u32 & WS_MAXIMIZEBOX != 0
         {
             match m {
-                // Let DWM track activation for acrylic. -1 suppresses native frame painting.
-                WM_NCACTIVATE => return DefWindowProcW(h, m, w, -1),
+                // DWM needs activation for acrylic. Some themes still paint a frame with -1.
+                WM_NCACTIVATE => return without_frame_paint(h, || DefWindowProcW(h, m, w, -1)),
                 WM_NCPAINT | 0x00AE | 0x00AF => return 0,
                 // The renderer supplies the complete frame on resize.
                 WM_NCCALCSIZE => {
